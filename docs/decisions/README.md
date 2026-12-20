@@ -8,4 +8,7 @@ Record significant architectural decisions in numbered files named `NNNN-short-t
 - Decision and consequences.
 - Review findings or references, with a link to any superseding record.
 
-No application architecture decisions have been made yet.
+## Accepted decisions
+
+- [0001 — Local scheduler and snapshot persistence](0001-local-scheduler.md)
+- [0002 — Codex App Server, subscription admission and isolation](0002-codex-runtime.md)

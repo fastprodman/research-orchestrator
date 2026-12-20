@@ -2,7 +2,7 @@
 
 ## Project context
 
-This project is a general-purpose autonomous research orchestration engine written in Go. The detailed objective is pending. Wait for the user's objective before defining application architecture or implementing features.
+This project is a general-purpose autonomous research orchestration engine written in Go. The approved objective and requirements are in `OBJECTIVE.md`. The current implementation and development roadmap are recorded in the project documentation.
 
 At the start of each task, read `docs/objectives.md`, `docs/architecture.md`, `docs/progress.md`, and any relevant decisions in `docs/decisions/`.
 

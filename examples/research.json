@@ -1,0 +1,32 @@
+{
+  "objective": "Compare the publicly documented trade-offs of geothermal and solar power for district heating. Identify the conditions under which each can be practical.",
+  "methodology": "Prefer government, academic, and engineering sources. Record source URLs, dates, assumptions, and limitations. Separate reported facts from inference. Do not invent evidence.",
+  "termination_criteria": "Reach a justified comparison covering cost drivers, climate, infrastructure, and environmental constraints, or explain material gaps in the available evidence.",
+  "web_search": "cached",
+  "planner": "planner",
+  "reviewer": "reviewer",
+  "roles": {
+    "planner": {
+      "model": "gpt-6.2-sol",
+      "effort": "medium",
+      "instructions": "Decompose research into bounded tasks, using independent evidence streams when useful."
+    },
+    "researcher": {
+      "model": "gpt-6-luna",
+      "effort": "medium",
+      "instructions": "Find and assess primary sources, recording evidence and citations."
+    },
+    "reviewer": {
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "instructions": "Evaluate source quality and coverage. Justify conclusions and identify gaps."
+    }
+  },
+  "limits": {
+    "max_tasks": 12,
+    "max_turns": 14,
+    "max_concurrent": 2,
+    "max_usage_percent": 70,
+    "task_timeout_seconds": 600
+  }
+}
