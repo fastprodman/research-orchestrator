@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -22,7 +23,8 @@ type turn struct {
 	Status string `json:"status"`
 	Items  []item `json:"items"`
 	Error  *struct {
-		Message string `json:"message"`
+		Message string          `json:"message"`
+		Info    json.RawMessage `json:"codexErrorInfo"`
 	} `json:"error"`
 }
 
@@ -30,6 +32,9 @@ func (r *Runtime) Run(ctx context.Context, req model.RunRequest, checkpoint func
 	result := model.RunResult{ThreadID: req.Task.ThreadID, TurnID: req.Task.TurnID}
 	if result.ThreadID != "" {
 		return r.recover(ctx, req, result, checkpoint)
+	}
+	if req.ReconcileOnly {
+		return result, errors.New("generation unavailable during reconciliation")
 	}
 	if err := r.checkConfig(ctx, req.WorkDir); err != nil {
 		return result, err
@@ -79,6 +84,9 @@ func (r *Runtime) Run(ctx context.Context, req model.RunRequest, checkpoint func
 	if len(req.Schema) != 0 {
 		turnParams["outputSchema"] = req.Schema
 	}
+	if ctx.Err() != nil {
+		return result, model.InterruptedError{Cause: stopCause(ctx)}
+	}
 	if err := r.client.call(ctx, "turn/start", turnParams, &started); err != nil {
 		// Once turn/start was sent the request may have been accepted even
 		// without a response. Stop admission until persisted history is checked.
@@ -89,7 +97,7 @@ func (r *Runtime) Run(ctx context.Context, req model.RunRequest, checkpoint func
 	}
 	result.TurnID = started.Turn.ID
 	if err := checkpoint(result.ThreadID, result.TurnID); err != nil {
-		r.interrupt(result)
+		_, _ = r.stopTurn(result, "checkpoint failure")
 		return result, err
 	}
 	return r.await(ctx, result)
@@ -139,6 +147,9 @@ func (r *Runtime) recover(ctx context.Context, req model.RunRequest, result mode
 			}, nil); err != nil {
 				return result, fmt.Errorf("resume saved thread: %w", err)
 			}
+			if req.ReconcileOnly {
+				return r.stopTurn(result, "quota")
+			}
 			break
 		}
 	}
@@ -162,10 +173,7 @@ func (r *Runtime) await(ctx context.Context, result model.RunResult) (model.RunR
 		turns, err := r.listTurns(ctx, result.ThreadID)
 		if err != nil {
 			if ctx.Err() != nil {
-				if interruptErr := r.interrupt(result); interruptErr != nil {
-					return result, transportError{fmt.Errorf("could not confirm turn interruption: %w", interruptErr)}
-				}
-				return result, ctx.Err()
+				return r.stopTurn(result, stopCause(ctx))
 			}
 			var fatal interface{ Fatal() bool }
 			if errors.As(err, &fatal) && fatal.Fatal() {
@@ -185,9 +193,16 @@ func (r *Runtime) await(ctx context.Context, result model.RunResult) (model.RunR
 					return result, errors.New("completed turn contains no final assistant message")
 				}
 				return result, nil
-			case "failed", "interrupted":
+			case "interrupted":
+				result.Text = partialText(t.Items)
+				return result, model.InterruptedError{Cause: "provider"}
+			case "failed":
 				message := t.Status
 				if t.Error != nil {
+					if cause := retryCause(t.Error.Info); cause != "" {
+						result.Text = partialText(t.Items)
+						return result, model.InterruptedError{Cause: cause}
+					}
 					message += ": " + t.Error.Message
 				}
 				return result, fmt.Errorf("Codex turn %s", message)
@@ -195,19 +210,40 @@ func (r *Runtime) await(ctx context.Context, result model.RunResult) (model.RunR
 		}
 		select {
 		case <-ctx.Done():
-			if err := r.interrupt(result); err != nil {
-				return result, transportError{fmt.Errorf("could not confirm turn interruption: %w", err)}
-			}
-			return result, ctx.Err()
+			return r.stopTurn(result, stopCause(ctx))
 		case <-ticker.C:
 		}
 	}
 }
 
-func (r *Runtime) interrupt(result model.RunResult) error {
-	if result.ThreadID == "" || result.TurnID == "" {
-		return nil
+func retryCause(raw json.RawMessage) string {
+	var code string
+	if json.Unmarshal(raw, &code) != nil {
+		var details map[string]json.RawMessage
+		if json.Unmarshal(raw, &details) != nil || len(details) != 1 {
+			return ""
+		}
+		for name := range details {
+			code = name
+		}
 	}
+	switch code {
+	case "usageLimitExceeded", "rateLimitExceeded":
+		return "provider quota"
+	case "serverOverloaded", "internalServerError", "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts":
+		return "provider"
+	}
+	return ""
+}
+
+func stopCause(ctx context.Context) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "controller stopped"
+}
+
+func (r *Runtime) stopTurn(result model.RunResult, cause string) (model.RunResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	interruptErr := r.client.call(ctx, "turn/interrupt", map[string]string{
@@ -219,20 +255,43 @@ func (r *Runtime) interrupt(result model.RunResult) error {
 		turns, err := r.listTurns(ctx, result.ThreadID)
 		if err == nil {
 			for _, t := range turns {
-				if t.ID == result.TurnID && (t.Status == "completed" || t.Status == "interrupted" || t.Status == "failed") {
-					return nil
+				if t.ID != result.TurnID {
+					continue
+				}
+				switch t.Status {
+				case "completed":
+					result.Text = finalText(t.Items)
+					if result.Text == "" {
+						return result, errors.New("completed turn contains no final assistant message")
+					}
+					return result, nil
+				case "interrupted":
+					result.Text = partialText(t.Items)
+					return result, model.InterruptedError{Cause: cause}
+				case "failed":
+					return result, errors.New("turn failed during interruption")
 				}
 			}
 		}
 		select {
 		case <-ctx.Done():
 			if interruptErr != nil {
-				return interruptErr
+				return result, transportError{fmt.Errorf("unconfirmed interruption: %w", interruptErr)}
 			}
-			return ctx.Err()
+			return result, transportError{fmt.Errorf("unconfirmed interruption: %w", ctx.Err())}
 		case <-ticker.C:
 		}
 	}
+}
+
+func partialText(items []item) string {
+	var messages []string
+	for _, entry := range items {
+		if entry.Type == "agentMessage" && entry.Text != "" {
+			messages = append(messages, entry.Text)
+		}
+	}
+	return strings.Join(messages, "\n")
 }
 
 func finalText(items []item) string {

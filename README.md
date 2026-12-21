@@ -28,9 +28,9 @@ Use the same data root for all projects managed on the account. The default is `
 .\research-orchestrator.exe results district-heating
 ```
 
-Run status and control commands in another terminal. Pause prevents new tasks from starting while in-flight turns drain. Ctrl+C stops the scheduler and retains session checkpoints. Run again to reconcile saved attempts. `run --once` performs one dispatch wave and exits. `configure PROJECT CONFIG.json` updates a project when the scheduler is stopped and retains its previous evidence and execution history. Create a separate project for a substantially different research objective.
+Run status and control commands in another terminal. Pause interrupts active work and closes admission for the project. Ctrl+C stops the scheduler and retains session checkpoints. Run again to reconcile saved attempts. The controller waits for unresolved operator requests while independent work proceeds. `run --once` performs one dispatch wave and exits. `configure PROJECT CONFIG.json` updates a project when the scheduler is stopped and retains its previous evidence and execution history. Create a separate project for a substantially different research objective.
 
-When a task requests human input, use `answer PROJECT TASK INPUT_FILE` with non-secret information or a decision in a text file. For credential requests, configure the credential outside the orchestrator and report its status using `credential PROJECT TASK available` or `unavailable`. For permission requests, use `permission PROJECT TASK allow` or `deny`. These responses inform the research agent and preserve the runtime's fixed tool and approval policy. Use `retry PROJECT TASK` to reconcile a blocked execution. If its persisted turn failed or cannot be identified, inspect the task and provider history before using `restart PROJECT TASK` to reserve a new attempt.
+When a task requests human input, use `answer PROJECT TASK INPUT_FILE` with non-secret information or a decision in a text file. Use `file PROJECT TASK PATH` for CSV, JSON or Markdown files up to 8 MiB. Numerical inputs are limited to 2 MiB. For bearer-token sources on Windows, pipe the token from your secret manager into `provision PROJECT SOURCE`. This encrypts it with current-user DPAPI and binds its lookup to the configured project, source and URL. Alternatively, supply the operator-configured environment variable to the controller process using your secret manager. After provisioning, use `credential PROJECT TASK available` or `unavailable`. For permission requests, use `permission PROJECT TASK allow` or `deny`. Approval grants access only to the fixed configured source for that task. Denial lets the agent investigate alternatives. Use `retry PROJECT TASK` to reconcile a blocked execution. If a persisted turn cannot be safely reconciled, inspect its provider history before using `restart PROJECT TASK`. Completed tool outputs are retained across model restarts.
 
 Research artifacts and conclusions are stored under `data/projects/PROJECT/artifacts`. Agent-provided CSV, JSON and Markdown datasets are saved as independently accessible files under `artifacts/datasets/TASK/attempt-N`. Canonical state and prior snapshots preserve task progress and session identifiers. Use a private local data directory and retain it across restarts.
 
@@ -40,7 +40,35 @@ Start from [examples/research.json](examples/research.json). Specify the objecti
 
 Native web search supports cached, live or disabled modes. The initial Codex adapter disables filesystem-capable tools, inherited MCP/connectors, hooks, plugins and nested agents to protect local state and credentials. Other runtime and tool adapters can be implemented through the provider interface.
 
-The quota threshold is an admission limit. In-flight model work and other clients share account usage, so choose a threshold with headroom. Unknown or denied quota blocks new research until a fresh reading permits it. The orchestrator uses the standard service tier and does not invoke credit purchase or paid API operations.
+### Account-wide quota policy
+
+```powershell
+.\research-orchestrator.exe policy examples/account-policy.json
+.\research-orchestrator.exe policy
+.\research-orchestrator.exe usage
+.\research-orchestrator.exe status
+```
+
+The default account policy permits up to 90% in each provider window and targets a daily budget of five percentage points of total weekly allowance. Daily reset uses Europe/Riga local midnight. The account ledger includes changes from other clients. Set the policy while the controller is stopped. Existing project usage thresholds additionally restrict admission.
+
+The controller polls during active work at most 30 seconds apart, plus the time needed to obtain a response, and refreshes after completed work. It limits concurrency using configurable headroom (`reserve_percent` per active turn) and interrupts work when quota headroom shrinks. Fresh reliable telemetry is required for resumption. Use one persistent data root and one scheduler for the account.
+
+On the first observation, existing weekly usage is conservatively charged to the current day because earlier daily attribution is unknown. A weekly reset charges the maximum unobserved tail of the old weekly window plus new usage. Crossing midnight attributes unobserved increases to the new day. These choices may pause work for the remainder of a day. Percentage rounding, telemetry lag, concurrent activity outside the controller, and the absence of an atomic provider reservation prevent an exact hard spending guarantee. Select headroom appropriate to the workload. Standard subscription routing is required.
+
+### Empirical research
+
+```powershell
+.\research-orchestrator.exe create iris examples/empirical.json
+.\research-orchestrator.exe run --concurrency 1 --confirm-auto-reload-disabled
+```
+
+Enable `tools.compute` for a deterministic numerical interpreter and configure `tools.sources` by name with an HTTPS URL, `format` (CSV or JSON), optional `credential_env` and optional `require_permission`. Agents select the fixed source ID, a named artifact from a completed dependency, and a bounded numerical program. The broker performs read-only GET requests to public addresses with TLS verification, rejects redirects and bounds the response. Set credential names only for trusted source endpoints.
+
+Programs use JSON objects containing optional `rows` for synthetic observations, `path` for nested JSON arrays, `filter`, `map` expressions and statistical `aggregate` declarations. For example, on a CSV containing a numeric `value` column, use `{"aggregate":{"average":{"op":"mean","expr":"value"},"variance":{"op":"variance","expr":"value"}}}`. The interpreter supports arithmetic, mathematical functions, filters and statistical aggregates. It has no filesystem, shell or network capability. Results include raw datasets, computed rows, statistics and SHA-256 provenance manifests. The model receives bounded previews and can request further calculations on the full artifact.
+
+Configure named `quality.hypotheses`, a distinct `verifier_role`, and `require_experiment` for empirical projects. The controller checks that supported or refuted hypotheses cite completed research and independent verification tasks. Empirical verification requires executed numerical results from distinct programs with matching input digests. Insufficient-evidence reviews identify unresolved hypotheses and gaps. Duplicate proposal and stagnation detection use deterministic comparisons. The reviewer evaluates the scientific significance of evidence and whether the two methods genuinely test the hypothesis.
+
+Large text and artifact bytes are deduplicated in `projects/PROJECT/blobs`. Keep that directory with the project's state and history when making backups. Derived dataset files remain directly accessible.
 
 ### Validate
 
@@ -50,6 +78,15 @@ go vet ./...
 ```
 
 Automated tests use fake agents and simulated App Server responses. They require no subscription usage. See [implementation progress](docs/progress.md) for verified live checks and outstanding work.
+
+To repeat the empirical integration exercise with actual public data acquisition, use:
+
+```powershell
+$env:RESEARCH_LIVE_DATA = '1'
+go test ./internal/engine -run '^TestEmpiricalRecovery$' -count=1 -v
+```
+
+The test uses the real numerical interpreter, persistence and operator controls with scripted model responses and quota events. Set `RESEARCH_EVIDENCE_ROOT` to a new directory to retain the resulting project and artifacts.
 
 ## Development team
 

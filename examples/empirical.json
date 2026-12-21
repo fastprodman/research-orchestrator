@@ -1,0 +1,37 @@
+{
+  "objective": "Estimate the mean sepal length in the published Iris sample and independently reproduce the calculation.",
+  "methodology": "Acquire the configured CSV once. Preserve the observed data and its digest. Compute the mean using the numerical interpreter. Independently calculate the sum and divide by the count on identical original data. Consider sampling limitations.",
+  "termination_criteria": "Report the sample mean and count, agreement between independent calculations, evidence task IDs and uncertainties. Assess the hypothesis only for the published sample.",
+  "web_search": "disabled",
+  "planner": "planner",
+  "reviewer": "reviewer",
+  "roles": {
+    "planner": {"model":"gpt-6.2-sol","effort":"low","instructions":"Plan bounded empirical tasks and preserve the original dataset."},
+    "researcher": {"model":"gpt-6-luna","effort":"low","instructions":"Base measurements on executed numerical programs and record limitations."},
+    "verifier": {"model":"gpt-6.2-sol","effort":"low","instructions":"Independently replicate the calculation on identical source bytes using a distinct program."},
+    "reviewer": {"model":"gpt-6.2-sol","effort":"medium","instructions":"Evaluate the evidence and independent replication. State justified conclusions or remaining gaps."}
+  },
+  "tools": {
+    "compute": true,
+    "sources": {
+      "iris": {
+        "url": "https://raw.githubusercontent.com/mwaskom/seaborn-data/master/iris.csv",
+        "format": "csv",
+        "require_permission": true
+      }
+    }
+  },
+  "quality": {
+    "hypotheses": {"mean":"The mean sepal length exceeds five in the supplied sample."},
+    "verifier_role": "verifier",
+    "require_experiment": true,
+    "max_stagnant_rounds": 2
+  },
+  "limits": {
+    "max_tasks": 16,
+    "max_turns": 18,
+    "max_concurrent": 2,
+    "max_usage_percent": 90,
+    "task_timeout_seconds": 300
+  }
+}

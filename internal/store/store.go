@@ -12,8 +12,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"research-orchestrator/internal/model"
+	"research-orchestrator/internal/quota"
 )
 
 type Store struct {
@@ -49,6 +51,71 @@ func (s *Store) ReadUsage() (model.UsageRecord, error) {
 	}
 	err = json.Unmarshal(content, &record)
 	return record, err
+}
+
+func (s *Store) LoadLedger() (quota.Ledger, error) {
+	var stored struct {
+		quota.Ledger
+		Spent      *float64      `json:"spent"`
+		ObservedAt *time.Time    `json:"observed_at"`
+		Usage      *model.Usage  `json:"usage"`
+		Weekly     *model.Window `json:"weekly"`
+	}
+	err := readStrictJSON(filepath.Join(s.root, "ledger.json"), &stored)
+	if errors.Is(err, os.ErrNotExist) {
+		return quota.Ledger{}, nil
+	}
+	if err != nil {
+		return quota.Ledger{}, err
+	}
+	if stored.Spent == nil || stored.ObservedAt == nil || stored.Usage == nil || stored.Weekly == nil {
+		return quota.Ledger{}, errors.New("persisted quota ledger is incomplete")
+	}
+	stored.Ledger.Spent, stored.Ledger.ObservedAt = *stored.Spent, *stored.ObservedAt
+	stored.Ledger.Usage, stored.Ledger.Weekly = *stored.Usage, *stored.Weekly
+	return stored.Ledger, nil
+}
+
+func (s *Store) SaveLedger(ledger quota.Ledger) error {
+	return writeJSON(filepath.Join(s.root, "ledger.json"), ledger)
+}
+
+func (s *Store) Policy() (quota.Policy, error) {
+	var policy quota.Policy
+	err := readStrictJSON(filepath.Join(s.root, "policy.json"), &policy)
+	if errors.Is(err, os.ErrNotExist) {
+		return quota.DefaultPolicy(), nil
+	}
+	if err != nil {
+		return quota.Policy{}, err
+	}
+	return policy, policy.Validate()
+}
+
+func (s *Store) SetPolicy(policy quota.Policy) error {
+	if err := policy.Validate(); err != nil {
+		return err
+	}
+	return writeJSON(filepath.Join(s.root, "policy.json"), policy)
+}
+
+func readStrictJSON(path string, value any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data)) == 0 || bytes.TrimSpace(data)[0] != '{' {
+		return errors.New("expected JSON object")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
 }
 
 func (s *Store) projectDir(id string) string {
@@ -102,20 +169,17 @@ func (s *Store) Read(id string) (*model.State, error) {
 	if err != nil {
 		return nil, err
 	}
-	var state model.State
-	if err = json.Unmarshal(data, &state); err != nil {
+	state, err := s.decodeState(id, data)
+	if err != nil {
 		return nil, fmt.Errorf("read project %s: %w", id, err)
 	}
-	if state.ID != id {
-		return nil, fmt.Errorf("snapshot project ID mismatch: %q", state.ID)
-	}
-	if err := validatePaths(&state); err != nil {
+	if err := validatePaths(state); err != nil {
 		return nil, err
 	}
 	if err := state.Config.Validate(); err != nil {
 		return nil, fmt.Errorf("project %s: %w", id, err)
 	}
-	return &state, nil
+	return state, nil
 }
 
 func (s *Store) List() ([]*model.State, error) {
@@ -146,12 +210,16 @@ func (s *Store) Save(state *model.State) error {
 	if err := validatePaths(state); err != nil {
 		return err
 	}
+	snapshot, err := s.encodeState(state)
+	if err != nil {
+		return err
+	}
 	path := s.stateFile(state.ID)
 	previous, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err == nil {
+	if err == nil && !bytes.Equal(previous, snapshot) {
 		history := filepath.Join(s.projectDir(state.ID), "history")
 		if err := os.MkdirAll(history, 0700); err != nil {
 			return err
@@ -160,7 +228,7 @@ func (s *Store) Save(state *model.State) error {
 			return err
 		}
 	}
-	if err := writeJSON(path, state); err != nil {
+	if err := writeFile(path, snapshot); err != nil {
 		return err
 	}
 	return s.Export(state)
@@ -175,12 +243,14 @@ func (s *Store) Export(state *model.State) error {
 		return err
 	}
 	for _, task := range state.Tasks {
+		record, err := s.encodeTask(state.ID, task, true)
+		if err != nil {
+			return err
+		}
 		artifact := struct {
-			Project string     `json:"project"`
-			Task    model.Task `json:"task"`
-		}{state.ID, task}
-		// Exclude operator input from shared research artifacts.
-		artifact.Task.Input = ""
+			Project string   `json:"project"`
+			Task    diskTask `json:"task"`
+		}{state.ID, record}
 		if err := writeJSON(filepath.Join(dir, task.ID+".json"), artifact); err != nil {
 			return err
 		}
@@ -188,15 +258,11 @@ func (s *Store) Export(state *model.State) error {
 			// Attempt-specific paths preserve provenance when an operator
 			// explicitly restarts a task that produced partial artifacts.
 			for _, dataset := range task.Artifacts {
-				attempt := dataset.Attempt
-				if attempt == 0 {
-					attempt = task.Attempts
-				}
-				datasets := filepath.Join(dir, "datasets", task.ID, fmt.Sprintf("attempt-%d", attempt))
-				if err := os.MkdirAll(datasets, 0700); err != nil {
+				path := filepath.Join(dir, datasetPath(task, dataset))
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 					return err
 				}
-				if err := writeFile(filepath.Join(datasets, dataset.Name+"."+dataset.Format), []byte(dataset.Content)); err != nil {
+				if err := writeFile(path, []byte(dataset.Content)); err != nil {
 					return err
 				}
 			}
@@ -206,6 +272,21 @@ func (s *Store) Export(state *model.State) error {
 		return writeFile(filepath.Join(dir, "conclusion.md"), []byte(state.Conclusion+"\n"))
 	}
 	return nil
+}
+
+const operatorFileName = "operator-file"
+
+func datasetAttempt(task model.Task, artifact model.Artifact) int {
+	// Older datasets without an attempt used the task's current attempt.
+	// Operator-provided tool inputs may be accepted before agent attempt 1.
+	if artifact.Attempt == 0 && artifact.Name != operatorFileName {
+		return task.Attempts
+	}
+	return artifact.Attempt
+}
+
+func datasetPath(task model.Task, artifact model.Artifact) string {
+	return filepath.Join("datasets", task.ID, fmt.Sprintf("attempt-%d", datasetAttempt(task, artifact)), artifact.Name+"."+artifact.Format)
 }
 
 func validatePaths(state *model.State) error {
@@ -224,11 +305,7 @@ func validatePaths(state *model.State) error {
 			if artifact.Attempt < 0 || artifact.Attempt > task.Attempts {
 				return fmt.Errorf("task %q: invalid artifact attempt", task.ID)
 			}
-			attempt := artifact.Attempt
-			if attempt == 0 {
-				attempt = task.Attempts
-			}
-			key := fmt.Sprintf("%d/%s", attempt, artifact.Name)
+			key := fmt.Sprintf("%d/%s", datasetAttempt(task, artifact), artifact.Name)
 			if seen[key] {
 				return fmt.Errorf("task %q: duplicate artifact %q", task.ID, artifact.Name)
 			}
@@ -283,9 +360,30 @@ func renameWithRetry(source, destination string) error {
 }
 
 type Control struct {
-	Action string `json:"action"`
-	TaskID string `json:"task_id,omitempty"`
-	Input  string `json:"input,omitempty"`
+	Action  string `json:"action"`
+	TaskID  string `json:"task_id,omitempty"`
+	Input   string `json:"input,omitempty"`
+	Format  string `json:"format,omitempty"`
+	Attempt *int   `json:"attempt,omitempty"`
+	Blocker string `json:"blocker,omitempty"`
+}
+
+const maxOperatorFileBytes = 8 * 1024 * 1024
+
+func blockerDigest(task model.Task) string {
+	// Bind to the precise blocked request, including previous answers. This
+	// prevents a queued duplicate from being consumed by a later request.
+	data, _ := json.Marshal([]any{task.RequestKind, task.Error, task.Result, task.Input,
+		task.ThreadID, task.TurnID, task.ToolGrant})
+	return contentDigest(string(data))
+}
+
+func operatorArtifact(task model.Task, control Control) (model.Artifact, error) {
+	if len(control.Input) > maxOperatorFileBytes || !utf8.ValidString(control.Input) {
+		return model.Artifact{}, errors.New("operator file must be UTF-8 and at most 8 MiB")
+	}
+	artifact := model.Artifact{Name: operatorFileName, Format: control.Format, Content: control.Input, Attempt: task.Attempts}
+	return artifact, artifact.Validate()
 }
 
 // QueueControl lets a second CLI process request changes without modifying the
@@ -297,6 +395,21 @@ func (s *Store) QueueControl(id string, control Control) error {
 	}
 	if control.Action == "answer" && strings.TrimSpace(control.Input) == "" {
 		return errors.New("answer must contain non-secret information")
+	}
+	if control.TaskID != "" {
+		for _, task := range state.Tasks {
+			if task.ID == control.TaskID {
+				attempt := task.Attempts
+				control.Attempt = &attempt
+				control.Blocker = blockerDigest(task)
+				if control.Action == "file" {
+					if _, err := operatorArtifact(task, control); err != nil {
+						return err
+					}
+				}
+				break
+			}
+		}
 	}
 	if !apply(state, control) {
 		return fmt.Errorf("control %q is not applicable to current project state", control.Action)
@@ -366,11 +479,14 @@ func apply(state *model.State, control Control) bool {
 			state.Status, state.Reason = "ready", ""
 			return true
 		}
-	case "answer", "credential", "permission", "retry", "restart":
+	case "answer", "credential", "permission", "file", "retry", "restart":
 		for i := range state.Tasks {
 			task := &state.Tasks[i]
 			if task.ID != control.TaskID || task.Status != "blocked" {
 				continue
+			}
+			if control.Attempt == nil || *control.Attempt != task.Attempts || control.Blocker != blockerDigest(*task) {
+				return false
 			}
 			var decision model.Decision
 			isQuestion := json.Unmarshal([]byte(task.Result), &decision) == nil &&
@@ -381,7 +497,8 @@ func apply(state *model.State, control Control) bool {
 			}
 			validResponse := control.Action == "answer" && (requestKind == "information" || requestKind == "decision") && strings.TrimSpace(control.Input) != "" ||
 				control.Action == "credential" && requestKind == "credential" && (control.Input == "available" || control.Input == "unavailable") ||
-				control.Action == "permission" && requestKind == "permission" && (control.Input == "allow" || control.Input == "deny")
+				control.Action == "permission" && requestKind == "permission" && (control.Input == "allow" || control.Input == "deny") ||
+				control.Action == "file" && requestKind == "file"
 			if isQuestion && validResponse {
 				answer := strings.TrimSpace(control.Input)
 				if control.Action == "credential" {
@@ -389,6 +506,34 @@ func apply(state *model.State, control Control) bool {
 				}
 				if control.Action == "permission" {
 					answer = "Operator decision: " + answer
+				}
+				if control.Action == "file" {
+					artifact, err := operatorArtifact(*task, control)
+					if err != nil {
+						return false
+					}
+					// Keep earlier attempt files. A repeated request in the same
+					// attempt can replace the current operator file; history keeps
+					// the previous canonical snapshot.
+					replaced := false
+					for i, existing := range task.Artifacts {
+						if existing.Name == operatorFileName && existing.Attempt == artifact.Attempt {
+							task.Artifacts[i] = artifact
+							replaced = true
+							break
+						}
+					}
+					if !replaced {
+						task.Artifacts = append(task.Artifacts, artifact)
+					}
+					answer = fmt.Sprintf("Operator dataset: %s.%s (attempt %d).", artifact.Name, artifact.Format, artifact.Attempt)
+				}
+				if task.Tool != nil && !task.ToolDone {
+					if control.Action == "permission" {
+						task.ToolGrant = control.Input
+					} else if control.Action == "credential" && control.Input == "unavailable" {
+						task.ToolGrant = "deny"
+					}
 				}
 				if task.Input != "" {
 					task.Input += "\n\n"
@@ -398,7 +543,13 @@ func apply(state *model.State, control Control) bool {
 				task.ThreadID, task.TurnID, task.Result = "", "", ""
 			} else if control.Action == "restart" && !isQuestion {
 				task.ThreadID, task.TurnID, task.Result = "", "", ""
-				task.Artifacts = nil
+				var retained []model.Artifact
+				for _, artifact := range task.Artifacts {
+					if artifact.Name == operatorFileName || task.ToolDone {
+						retained = append(retained, artifact)
+					}
+				}
+				task.Artifacts = retained
 			} else if control.Action != "retry" || isQuestion {
 				return false
 			}

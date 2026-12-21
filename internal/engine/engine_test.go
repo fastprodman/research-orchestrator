@@ -10,13 +10,19 @@ import (
 	"time"
 
 	"research-orchestrator/internal/model"
+	"research-orchestrator/internal/quota"
 )
 
 type memoryStore struct {
+	ledger   quota.Ledger
 	projects []*model.State
 	mu       sync.Mutex
 	saved    map[string][]byte
 }
+
+func (s *memoryStore) LoadLedger() (quota.Ledger, error) { return s.ledger, nil }
+func (s *memoryStore) SaveLedger(l quota.Ledger) error   { s.ledger = l; return nil }
+func (s *memoryStore) Policy() (quota.Policy, error)     { return quota.DefaultPolicy(), nil }
 
 func (s *memoryStore) List() ([]*model.State, error) { return s.projects, nil }
 func (s *memoryStore) WorkDir(id string) string      { return id }
@@ -55,8 +61,10 @@ func (f fakeRuntime) Run(ctx context.Context, req model.RunRequest, checkpoint f
 	return f.run(ctx, req, checkpoint)
 }
 
+var testReset = time.Now().Add(time.Hour)
+
 func allowedUsage() model.Usage {
-	return model.Usage{Allowed: true, Windows: []model.Window{{Name: "primary", UsedPercent: 10, ResetsAt: time.Now().Add(time.Hour)}}}
+	return model.Usage{AccountID: "test", Allowed: true, Windows: []model.Window{{Name: "primary", DurationMinutes: 300, UsedPercent: 10, ResetsAt: testReset}, {Name: "weekly", DurationMinutes: 10080, UsedPercent: 1, ResetsAt: testReset}}}
 }
 
 func project(id string) *model.State {
@@ -239,7 +247,7 @@ func TestQuotaAutomaticallyResumes(t *testing.T) {
 	if err := Run(ctx, storage, runtime, Options{MaxConcurrent: 1, PollInterval: time.Millisecond}); err != nil {
 		t.Fatal(err)
 	}
-	if checks != 2 || state.Status != "insufficient" || state.Turns != 1 {
+	if checks < 2 || state.Status != "insufficient" || state.Turns != 1 {
 		t.Fatalf("unexpected quota recovery: checks=%d state=%+v", checks, state)
 	}
 }

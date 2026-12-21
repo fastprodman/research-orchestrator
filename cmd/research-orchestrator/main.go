@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"research-orchestrator/internal/codex"
+	"research-orchestrator/internal/credential"
 	"research-orchestrator/internal/engine"
 	"research-orchestrator/internal/model"
+	"research-orchestrator/internal/quota"
 	"research-orchestrator/internal/store"
 )
 
@@ -38,7 +40,10 @@ func execute(args []string, out io.Writer) error {
   configure PROJECT CONFIG.json     update a project while scheduler is stopped
   status [PROJECT]                  show projects, tasks and blockers
   results PROJECT                   show research artifacts directory
-  usage                             read current subscription allocation
+  usage                             read current subscription allocation and budget
+  policy [POLICY.json]              show or set account limits
+  provision PROJECT SOURCE          store a bearer token from stdin with Windows DPAPI
+  file PROJECT TASK PATH            provide a CSV, JSON or Markdown data file
   run [--concurrency N] [--poll DURATION] [--once] --confirm-auto-reload-disabled
                                     execute eligible work across all projects
   pause PROJECT                     stop new work for a project
@@ -69,6 +74,71 @@ func execute(args []string, out io.Writer) error {
 	}
 	command, args := args[0], args[1:]
 	switch command {
+	case "policy":
+		if len(args) > 1 {
+			return errors.New("policy accepts at most one JSON file")
+		}
+		if len(args) == 1 {
+			lock, err := storage.Lock()
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+			f, err := os.Open(args[0])
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			p := quota.DefaultPolicy()
+			dec := json.NewDecoder(f)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&p); err != nil {
+				return err
+			}
+			if dec.Decode(new(any)) != io.EOF {
+				return errors.New("expected one policy object")
+			}
+			if err := storage.SetPolicy(p); err != nil {
+				return err
+			}
+		}
+		p, err := storage.Policy()
+		if err != nil {
+			return err
+		}
+		return printJSON(out, p)
+	case "provision":
+		if len(args) != 2 {
+			return errors.New("provision requires PROJECT SOURCE and a token via stdin")
+		}
+		p, err := storage.Read(args[0])
+		if err != nil {
+			return err
+		}
+		src, ok := p.Config.Tools.Sources[args[1]]
+		if !ok || src.CredentialEnv == "" {
+			return errors.New("unknown or unauthenticated source")
+		}
+		info, err := os.Stdin.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeCharDevice != 0 {
+			return errors.New("pipe the token from a secret manager to avoid console echo")
+		}
+		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 8195))
+		if err != nil {
+			return err
+		}
+		if len(raw) >= 8195 {
+			return errors.New("credential exceeds size limit")
+		}
+		vault := credential.Vault{Root: *data}
+		if err := vault.Save(p.ID, args[1], src, strings.TrimRight(string(raw), "\r\n")); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "Credential provisioned for", args[1])
+		return nil
 	case "create", "configure":
 		if len(args) != 2 {
 			return fmt.Errorf("%s requires PROJECT CONFIG.json", command)
@@ -100,6 +170,12 @@ func execute(args []string, out io.Writer) error {
 			if cfg.Limits.MaxTasks < len(state.Tasks) || cfg.Limits.MaxTurns < state.Turns {
 				return errors.New("configuration limits cannot be below persisted consumption")
 			}
+			for i := range state.Tasks {
+				task := &state.Tasks[i]
+				if task.Tool != nil && !task.ToolDone && task.Tool.Source != "" && cfg.Tools.Sources[task.Tool.Source] != state.Config.Tools.Sources[task.Tool.Source] {
+					return errors.New("cannot change source configuration while a task depends on access to that source")
+				}
+			}
 			state.Config = cfg
 			if state.Status == "limit" && cfg.Limits.MaxTasks > len(state.Tasks) && cfg.Limits.MaxTurns > state.Turns {
 				state.Status, state.Reason = "ready", ""
@@ -125,18 +201,36 @@ func execute(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if record, err := storage.ReadUsage(); err == nil {
-			fmt.Fprintf(out, "Last quota check %s (ordinary usage allowed: %t) %s\n", record.CheckedAt.Format(time.RFC3339), record.Usage.Allowed, record.Error)
-			for _, window := range record.Usage.Windows {
-				fmt.Fprintf(out, "  %s  %.1f%% used  resets %s\n", window.Name, window.UsedPercent, window.ResetsAt.Format(time.RFC3339))
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
+		ledger, err := storage.LoadLedger()
+		if err != nil {
 			return err
 		}
+		policy, err := storage.Policy()
+		if err != nil {
+			return err
+		}
+		status := ledger.Evaluate(time.Now(), policy, 64)
+		fmt.Fprintf(out, "Account %s (%s) daily %.2f / %.2f weekly points, %.2f remaining; short limit %.2f%%, weekly limit %.2f%%\n", ledger.Day, policy.Timezone, status.Spent, policy.DailyPercent, status.Remaining, policy.ShortPercent, policy.WeeklyPercent)
+		fmt.Fprintf(out, "Last quota observation %s, quota-based concurrency capacity %d\n", ledger.ObservedAt.Format(time.RFC3339), status.Capacity)
+		if status.Reason != "" {
+			fmt.Fprintln(out, "Quota:", status.Reason)
+		}
+		if !status.ResumeAt.IsZero() {
+			fmt.Fprintln(out, "Earliest estimated resumption", status.ResumeAt.Format(time.RFC3339))
+		}
+		for _, w := range ledger.Usage.Windows {
+			fmt.Fprintf(out, "  %s (%d minutes) %.2f%% used, resets %s\n", w.Name, w.DurationMinutes, w.UsedPercent, w.ResetsAt.Format(time.RFC3339))
+		}
 		for _, state := range states {
-			fmt.Fprintf(out, "%s  %s  %d tasks  %d/%d turns  %s\n", state.ID, state.Status, len(state.Tasks), state.Turns, state.Config.Limits.MaxTurns, state.Reason)
+			fmt.Fprintf(out, "%s  %s  %d/%d tasks  %d/%d turns  %s\n", state.ID, state.Status, len(state.Tasks), state.Config.Limits.MaxTasks, state.Turns, state.Config.Limits.MaxTurns, state.Reason)
 			for _, task := range state.Tasks {
 				fmt.Fprintf(out, "  %s  %s  %s  %s\n", task.ID, task.Kind, task.Status, task.Error)
+				if task.RequestKind != "" {
+					fmt.Fprintln(out, "    pending", task.RequestKind)
+				}
+				if task.Interruption != "" {
+					fmt.Fprintln(out, "    interruption", task.Interruption)
+				}
 			}
 		}
 		return nil
@@ -149,7 +243,7 @@ func execute(args []string, out io.Writer) error {
 		}
 		fmt.Fprintln(out, storage.WorkDir(args[0]))
 		return nil
-	case "pause", "resume", "answer", "credential", "permission", "retry", "restart":
+	case "pause", "resume", "answer", "file", "credential", "permission", "retry", "restart":
 		control := store.Control{Action: command}
 		switch command {
 		case "pause", "resume":
@@ -161,15 +255,26 @@ func execute(args []string, out io.Writer) error {
 				return fmt.Errorf("%s requires PROJECT TASK", command)
 			}
 			control.TaskID = args[1]
-		case "answer":
+		case "answer", "file":
 			if len(args) != 3 {
-				return errors.New("answer requires PROJECT TASK INPUT_FILE")
+				return fmt.Errorf("%s requires PROJECT TASK INPUT_FILE", command)
 			}
-			content, err := os.ReadFile(args[2])
+			input, err := os.Open(args[2])
 			if err != nil {
 				return err
 			}
-			control.TaskID, control.Input = args[1], strings.TrimSpace(string(content))
+			defer input.Close()
+			content, err := io.ReadAll(io.LimitReader(input, 8<<20+1))
+			if len(content) > 8<<20 {
+				return errors.New("input exceeds 8 MiB")
+			}
+			if err != nil {
+				return err
+			}
+			control.TaskID, control.Input = args[1], string(content)
+			if command == "file" {
+				control.Format = strings.TrimPrefix(strings.ToLower(filepath.Ext(args[2])), ".")
+			}
 		case "credential", "permission":
 			if len(args) != 3 {
 				return fmt.Errorf("%s requires PROJECT TASK and a response", command)
@@ -208,7 +313,28 @@ func execute(args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		return printJSON(out, usage)
+		policy, err := storage.Policy()
+		if err != nil {
+			return err
+		}
+		lock, lockErr := storage.Lock()
+		if lockErr == nil {
+			defer lock.Close()
+		}
+		ledger, err := storage.LoadLedger()
+		if err != nil {
+			return err
+		}
+		observeErr := ledger.Observe(time.Now(), usage, policy)
+		if lockErr == nil {
+			if err := storage.SaveLedger(ledger); err != nil {
+				return err
+			}
+		}
+		if observeErr != nil {
+			return observeErr
+		}
+		return printJSON(out, map[string]any{"usage": usage, "policy": policy, "day": ledger.Day, "budget": ledger.Evaluate(time.Now(), policy, 64), "persisted": lockErr == nil})
 	case "run":
 		runFlags := flag.NewFlagSet("run", flag.ContinueOnError)
 		runFlags.SetOutput(out)
@@ -245,7 +371,8 @@ func execute(args []string, out io.Writer) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
 		fmt.Fprintln(out, "Scheduler started. Use status from another terminal to monitor progress.")
-		options := engine.Options{MaxConcurrent: *parallel, PollInterval: *poll, Once: *once}
+		vault := credential.Vault{Root: *data}
+		options := engine.Options{MaxConcurrent: *parallel, PollInterval: *poll, Once: *once, WaitForInput: !*once, ResolveCredential: vault.Read}
 		err = runScheduler(ctx, storage, *binary, *data, options, out)
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 			fmt.Fprintln(out, "Scheduler stopped. Checkpoints preserved.")

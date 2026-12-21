@@ -21,11 +21,13 @@ func pointer[T any](value T) *T {
 func validRateLimits() rateLimits {
 	return rateLimits{
 		OrdinaryAllowed: pointer(true),
+		AccountID:       pointer("sample-account-id"),
 		RateLimits: snapshot{
 			LimitID: "codex",
 			Primary: &limitWindow{
-				UsedPercent: pointer(15.0),
-				ResetsAt:    pointer(time.Now().Add(time.Hour).Unix()),
+				UsedPercent:     pointer(15.0),
+				ResetsAt:        pointer(time.Now().Add(time.Hour).Unix()),
+				DurationMinutes: pointer(300),
 			},
 		},
 	}
@@ -44,6 +46,8 @@ func TestNormalizeUsageRequiresOrdinaryAllowanceAndWindows(t *testing.T) {
 		{name: "no windows", change: func(r *rateLimits) { r.RateLimits.Primary = nil }},
 		{name: "missing percentage", change: func(r *rateLimits) { r.RateLimits.Primary.UsedPercent = nil }, wantErr: true},
 		{name: "missing reset", change: func(r *rateLimits) { r.RateLimits.Primary.ResetsAt = nil }, wantErr: true},
+		{name: "missing duration", change: func(r *rateLimits) { r.RateLimits.Primary.DurationMinutes = nil }, wantErr: true},
+		{name: "invalid duration", change: func(r *rateLimits) { r.RateLimits.Primary.DurationMinutes = pointer(-1) }, wantErr: true},
 		{name: "negative percentage", change: func(r *rateLimits) { r.RateLimits.Primary.UsedPercent = pointer(-1.0) }, wantErr: true},
 		{name: "percentage above 100", change: func(r *rateLimits) { r.RateLimits.Primary.UsedPercent = pointer(100.01) }, wantErr: true},
 		{name: "NaN percentage", change: func(r *rateLimits) { r.RateLimits.Primary.UsedPercent = pointer(math.NaN()) }, wantErr: true},
@@ -80,14 +84,14 @@ func TestNormalizeUsageCombinesQuotaWindowsConservatively(t *testing.T) {
 	limits.ByID = map[string]snapshot{
 		"codex": {
 			LimitID: "codex",
-			Primary: &limitWindow{UsedPercent: pointer(85.0), ResetsAt: pointer(earliestReset)},
+			Primary: &limitWindow{UsedPercent: pointer(85.0), ResetsAt: pointer(earliestReset), DurationMinutes: pointer(300)},
 			Secondary: &limitWindow{
-				UsedPercent: pointer(20.0), ResetsAt: pointer(now.Add(7 * 24 * time.Hour).Unix()),
+				UsedPercent: pointer(20.0), ResetsAt: pointer(now.Add(7 * 24 * time.Hour).Unix()), DurationMinutes: pointer(10080),
 			},
 		},
 		"other": {
 			LimitID: "other",
-			Primary: &limitWindow{UsedPercent: pointer(30.0), ResetsAt: pointer(now.Add(time.Hour).Unix())},
+			Primary: &limitWindow{UsedPercent: pointer(30.0), ResetsAt: pointer(now.Add(time.Hour).Unix()), DurationMinutes: pointer(300)},
 		},
 	}
 	usage, err := normalizeUsage(limits)
@@ -106,6 +110,20 @@ func TestNormalizeUsageCombinesQuotaWindowsConservatively(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Errorf("missing windows: %v", want)
+	}
+	if usage.AccountID == "sample-account-id" || len(usage.AccountID) != 64 || usage.Windows[0].DurationMinutes != 300 {
+		t.Error("account fingerprint or duration missing")
+	}
+}
+
+func TestQuotaIdentityFallback(t *testing.T) {
+	user, email, workspace := "user-123", "Test@Example.com", "workspace-1"
+	identity := chatGPTIdentity(&user, &email, &workspace)
+	if len(identity) != 64 || identity != chatGPTIdentity(&user, nil, &workspace) || identity == chatGPTIdentity(&user, &email, nil) {
+		t.Fatal("user identity fingerprint is unstable or not workspace-specific")
+	}
+	if chatGPTIdentity(nil, &email, &workspace) != chatGPTIdentity(nil, pointer("test@example.com"), &workspace) || chatGPTIdentity(nil, nil, nil) != "" {
+		t.Fatal("email identity fallback is unstable or accepts missing identity")
 	}
 }
 

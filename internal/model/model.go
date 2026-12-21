@@ -26,6 +26,8 @@ type Limits struct {
 }
 
 type Config struct {
+	Tools               Tools           `json:"tools,omitempty"`
+	Quality             Quality         `json:"quality,omitempty"`
 	Objective           string          `json:"objective"`
 	Methodology         string          `json:"methodology"`
 	TerminationCriteria string          `json:"termination_criteria,omitempty"`
@@ -44,6 +46,12 @@ func ValidID(id string) bool {
 }
 
 func (c Config) Validate() error {
+	if err := c.Quality.Validate(c); err != nil {
+		return err
+	}
+	if err := c.Tools.Validate(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(c.Objective) == "" {
 		return errors.New("objective is required")
 	}
@@ -78,21 +86,28 @@ func (c Config) Validate() error {
 }
 
 type Task struct {
-	ID          string     `json:"id"`
-	Role        string     `json:"role"`
-	Kind        string     `json:"kind"`
-	Prompt      string     `json:"prompt"`
-	Status      string     `json:"status"`
-	DependsOn   []string   `json:"depends_on,omitempty"`
-	ThreadID    string     `json:"thread_id,omitempty"`
-	TurnID      string     `json:"turn_id,omitempty"`
-	Result      string     `json:"result,omitempty"`
-	Error       string     `json:"error,omitempty"`
-	Input       string     `json:"input,omitempty"`
-	RequestKind string     `json:"request_kind,omitempty"`
-	Artifacts   []Artifact `json:"artifacts,omitempty"`
-	PriorResult string     `json:"prior_result,omitempty"`
-	Attempts    int        `json:"attempts"`
+	Tool          *ToolCall  `json:"tool,omitempty"`
+	Alternative   string     `json:"alternative,omitempty"`
+	Interruption  string     `json:"interruption,omitempty"`
+	ToolDone      bool       `json:"tool_done,omitempty"`
+	ToolGrant     string     `json:"tool_grant,omitempty"`
+	BlockedReview bool       `json:"blocked_review,omitempty"`
+	Failures      int        `json:"failures,omitempty"`
+	ID            string     `json:"id"`
+	Role          string     `json:"role"`
+	Kind          string     `json:"kind"`
+	Prompt        string     `json:"prompt"`
+	Status        string     `json:"status"`
+	DependsOn     []string   `json:"depends_on,omitempty"`
+	ThreadID      string     `json:"thread_id,omitempty"`
+	TurnID        string     `json:"turn_id,omitempty"`
+	Result        string     `json:"result,omitempty"`
+	Error         string     `json:"error,omitempty"`
+	Input         string     `json:"input,omitempty"`
+	RequestKind   string     `json:"request_kind,omitempty"`
+	Artifacts     []Artifact `json:"artifacts,omitempty"`
+	PriorResult   string     `json:"prior_result,omitempty"`
+	Attempts      int        `json:"attempts"`
 }
 
 // Artifact is an independently exportable research result supplied by an agent.
@@ -134,30 +149,36 @@ type State struct {
 }
 
 type Proposal struct {
-	ID        string   `json:"id"`
-	Role      string   `json:"role"`
-	Prompt    string   `json:"prompt"`
-	DependsOn []string `json:"depends_on"`
+	Tool        *ToolCall `json:"tool,omitempty"`
+	Alternative string    `json:"alternative,omitempty"`
+	ID          string    `json:"id"`
+	Role        string    `json:"role"`
+	Prompt      string    `json:"prompt"`
+	DependsOn   []string  `json:"depends_on"`
 }
 
 type Decision struct {
-	Action      string     `json:"action"`
-	Reason      string     `json:"reason"`
-	Tasks       []Proposal `json:"tasks"`
-	Conclusion  string     `json:"conclusion"`
-	Question    string     `json:"question"`
-	RequestKind string     `json:"request_kind,omitempty"`
+	Assessments []HypothesisAssessment `json:"assessments,omitempty"`
+	Gaps        []string               `json:"gaps,omitempty"`
+	Action      string                 `json:"action"`
+	Reason      string                 `json:"reason"`
+	Tasks       []Proposal             `json:"tasks"`
+	Conclusion  string                 `json:"conclusion"`
+	Question    string                 `json:"question"`
+	RequestKind string                 `json:"request_kind,omitempty"`
 }
 
 type Window struct {
-	Name        string    `json:"name"`
-	UsedPercent float64   `json:"used_percent"`
-	ResetsAt    time.Time `json:"resets_at"`
+	DurationMinutes int       `json:"duration_minutes"`
+	Name            string    `json:"name"`
+	UsedPercent     float64   `json:"used_percent"`
+	ResetsAt        time.Time `json:"resets_at"`
 }
 
 type Usage struct {
-	Allowed bool     `json:"allowed"`
-	Windows []Window `json:"windows"`
+	AccountID string   `json:"account_id,omitempty"`
+	Allowed   bool     `json:"allowed"`
+	Windows   []Window `json:"windows"`
 }
 
 type UsageRecord struct {
@@ -167,13 +188,14 @@ type UsageRecord struct {
 }
 
 type RunRequest struct {
-	ProjectID string
-	Task      Task
-	Role      Role
-	Prompt    string
-	WorkDir   string
-	WebSearch string
-	Schema    json.RawMessage
+	ReconcileOnly bool
+	ProjectID     string
+	Task          Task
+	Role          Role
+	Prompt        string
+	WorkDir       string
+	WebSearch     string
+	Schema        json.RawMessage
 }
 
 type RunResult struct {
@@ -181,3 +203,11 @@ type RunResult struct {
 	TurnID   string
 	Text     string
 }
+
+// InterruptedError confirms that the provider stopped generation. An
+// ambiguous interruption must retain its IDs for reconciliation instead.
+type InterruptedError struct {
+	Cause string
+}
+
+func (e InterruptedError) Error() string { return "turn interrupted: " + e.Cause }

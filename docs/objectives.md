@@ -18,6 +18,11 @@ Deliver a reusable, locally operated Go research platform with independent proje
 - Deterministic scheduling, proposal validation, quota gates, recovery paths, human intervention and persistence are covered by automated tests without requiring subscription usage.
 - The real Codex installation is checked against its generated protocol and official documentation. Live generation requires a signed-in ChatGPT account, admissible quota and confirmation that auto reload is disabled.
 
-## Initial scope
+## Empirical research and operational acceptance
 
-Native hosted web search is the first project-selectable tool. Shell execution, browser control, inherited MCP/connectors and plugin tools are disabled for the Codex adapter. Research findings include source provenance and may provide independently exportable JSON, CSV and Markdown datasets. Credentials are configured externally and agents can request their availability status. External tool integrations and credential brokers are follow-up capabilities.
+- Govern all managed projects with independent short-window, weekly and daily account policies, persistent daily accounting, conservative quota monitoring and active interruption. The daily unit is a percentage point of weekly allowance and the default calendar timezone is Europe/Riga.
+- Support operator-specified external HTTPS data sources, authenticated bearer-token requests, bounded numerical programs, statistics and independently reproducible experiments. The broker owns capability enforcement and credentials. Agents select configured sources and dependency artifacts.
+- Persist information, file, decision, permission and credential requests and resume the affected tasks after resolution. Preserve completed acquisition and numerical outputs when a model turn is interrupted.
+- Support structured hypotheses, evidence references, independent verification, alternatives, stagnation detection and justified conclusions. Termination remains bounded by task, turn, time and quota limits.
+- Expose account policy, consumption, capacity, reset estimates, task state and interventions through the CLI. Keep dataset content and provenance independently accessible.
+- Validate the end-to-end lifecycle with actual public data acquisition, numerical replication, simulated model/quota events and a controller restart. Use the actual provider subscription only when the configured budget permits.

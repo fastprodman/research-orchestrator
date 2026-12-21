@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -12,13 +13,16 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"research-orchestrator/internal/model"
 )
 
 type Runtime struct {
-	client *client
+	client          *client
+	accountMu       sync.Mutex
+	accountIdentity string
 }
 
 // FindBinary supports an explicit path, PATH, and a desktop installation.
@@ -195,23 +199,41 @@ func (r *Runtime) checkConfig(ctx context.Context, cwd string) error {
 }
 
 func (r *Runtime) checkAccount(ctx context.Context) error {
+	_, err := r.readAccount(ctx)
+	return err
+}
+
+func (r *Runtime) readAccount(ctx context.Context) (string, error) {
 	var response struct {
 		Account *struct {
-			Type string `json:"type"`
+			Type          string  `json:"type"`
+			Email         *string `json:"email"`
+			WorkspaceName *string `json:"workspaceName"`
 		} `json:"account"`
+		UserID *string `json:"userId"`
 	}
 	if err := r.client.call(ctx, "account/read", map[string]bool{"refreshToken": false}, &response); err != nil {
-		return fmt.Errorf("check authentication: %w", err)
+		return "", fmt.Errorf("check authentication: %w", err)
 	}
 	if response.Account == nil || response.Account.Type != "chatgpt" {
-		return errors.New("a signed-in ChatGPT subscription account is required")
+		return "", errors.New("a signed-in ChatGPT subscription account is required")
 	}
-	return nil
+	identity := chatGPTIdentity(response.UserID, response.Account.Email, response.Account.WorkspaceName)
+	r.accountMu.Lock()
+	defer r.accountMu.Unlock()
+	if r.accountIdentity != "" && identity != r.accountIdentity {
+		return "", errors.New("ChatGPT account or workspace identity changed")
+	}
+	if identity != "" {
+		r.accountIdentity = identity
+	}
+	return identity, nil
 }
 
 type limitWindow struct {
-	UsedPercent *float64 `json:"usedPercent"`
-	ResetsAt    *int64   `json:"resetsAt"`
+	UsedPercent     *float64 `json:"usedPercent"`
+	ResetsAt        *int64   `json:"resetsAt"`
+	DurationMinutes *int     `json:"windowDurationMins"`
 }
 
 type credits struct {
@@ -231,6 +253,7 @@ type snapshot struct {
 
 type rateLimits struct {
 	OrdinaryAllowed *bool               `json:"ordinaryUsageAllowed"`
+	AccountID       *string             `json:"accountId"`
 	RateLimits      snapshot            `json:"rateLimits"`
 	ByID            map[string]snapshot `json:"rateLimitsByLimitId"`
 }
@@ -238,18 +261,66 @@ type rateLimits struct {
 func (r *Runtime) Usage(ctx context.Context) (model.Usage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := r.checkAccount(ctx); err != nil {
+	identity, err := r.readAccount(ctx)
+	if err != nil {
 		return model.Usage{}, err
 	}
 	var response rateLimits
-	if err := r.client.call(ctx, "account/rateLimits/read", nil, &response); err != nil {
+	if err := r.client.call(ctx, "account/rateLimits/read", map[string]bool{"supportsLunaReserve": false, "excludeResetCreditDetails": true}, &response); err != nil {
 		return model.Usage{}, fmt.Errorf("read subscription quota: %w", err)
 	}
-	return normalizeUsage(response)
+	usage, err := normalizeUsage(response)
+	if err != nil {
+		return model.Usage{}, err
+	}
+	short, weekly := false, false
+	for _, window := range usage.Windows {
+		if strings.HasPrefix(window.Name, "codex/") {
+			short = short || window.DurationMinutes == 300
+			weekly = weekly || window.DurationMinutes == 10080
+		}
+	}
+	if !short || !weekly {
+		return model.Usage{}, errors.New("missing account-wide Codex quota windows")
+	}
+	if usage.AccountID == "" {
+		usage.AccountID = identity
+	}
+	if usage.AccountID == "" {
+		return model.Usage{}, errors.New("subscription usage account identity unavailable")
+	}
+	return usage, nil
+}
+
+func fingerprint(kind, value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+value)))
+}
+
+func chatGPTIdentity(userID, email, workspace *string) string {
+	var workspaceName string
+	if workspace != nil {
+		workspaceName = strings.TrimSpace(*workspace)
+	}
+	if userID != nil && strings.TrimSpace(*userID) != "" {
+		return fingerprint("chatgpt-user", strings.TrimSpace(*userID)+"\x00"+workspaceName)
+	}
+	if email != nil && strings.TrimSpace(*email) != "" {
+		return fingerprint("chatgpt-email", strings.ToLower(strings.TrimSpace(*email))+"\x00"+workspaceName)
+	}
+	return ""
 }
 
 func normalizeUsage(response rateLimits) (model.Usage, error) {
 	usage := model.Usage{Allowed: response.OrdinaryAllowed != nil && *response.OrdinaryAllowed}
+	if response.AccountID != nil {
+		usage.AccountID = fingerprint("codex-account", strings.TrimSpace(*response.AccountID))
+	}
+	if response.RateLimits.LimitID == "" {
+		response.RateLimits.LimitID = "legacy"
+	}
 	snapshots := []snapshot{response.RateLimits}
 	keys := make([]string, 0, len(response.ByID))
 	for key := range response.ByID {
@@ -285,7 +356,7 @@ func normalizeUsage(response rateLimits) (model.Usage, error) {
 			if window == nil {
 				continue
 			}
-			if window.UsedPercent == nil || window.ResetsAt == nil || *window.UsedPercent < 0 || *window.UsedPercent > 100 ||
+			if window.UsedPercent == nil || window.ResetsAt == nil || window.DurationMinutes == nil || *window.DurationMinutes <= 0 || *window.UsedPercent < 0 || *window.UsedPercent > 100 ||
 				math.IsNaN(*window.UsedPercent) || math.IsInf(*window.UsedPercent, 0) {
 				return model.Usage{}, errors.New("subscription quota window is incomplete")
 			}
@@ -294,10 +365,18 @@ func normalizeUsage(response rateLimits) (model.Usage, error) {
 				// Process duplicates conservatively: highest usage and earliest reset.
 				for j := range usage.Windows {
 					if usage.Windows[j].Name == name {
+						if usage.Windows[j].DurationMinutes != *window.DurationMinutes {
+							return model.Usage{}, errors.New("subscription quota window duration conflicts")
+						}
 						if *window.UsedPercent > usage.Windows[j].UsedPercent {
 							usage.Windows[j].UsedPercent = *window.UsedPercent
 						}
 						reset := time.Unix(*window.ResetsAt, 0)
+						// Weekly reset identity is part of the durable daily ledger.
+						// Conflicting duplicates cannot be reconciled reliably.
+						if *window.DurationMinutes == 7*24*60 && !reset.Equal(usage.Windows[j].ResetsAt) {
+							return model.Usage{}, errors.New("subscription weekly quota reset conflicts")
+						}
 						if reset.Before(usage.Windows[j].ResetsAt) {
 							usage.Windows[j].ResetsAt = reset
 						}
@@ -306,7 +385,7 @@ func normalizeUsage(response rateLimits) (model.Usage, error) {
 				continue
 			}
 			seen[name] = true
-			usage.Windows = append(usage.Windows, model.Window{Name: name, UsedPercent: *window.UsedPercent,
+			usage.Windows = append(usage.Windows, model.Window{Name: name, UsedPercent: *window.UsedPercent, DurationMinutes: *window.DurationMinutes,
 				ResetsAt: time.Unix(*window.ResetsAt, 0)})
 		}
 	}

@@ -13,19 +13,29 @@ import (
 var decisionSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
-    "action": {"type": "string", "enum": ["continue", "conclude", "insufficient", "request_input"]},
+    "action": {"type": "string", "enum": ["continue", "conclude", "insufficient", "request_input", "wait"]},
     "reason": {"type": "string"},
     "tasks": {"type": "array", "items": {
       "type": "object", "properties": {
         "id": {"type": "string"}, "role": {"type": "string"},
-        "prompt": {"type": "string"}, "depends_on": {"type": "array", "items": {"type": "string"}}
-      }, "required": ["id", "role", "prompt", "depends_on"], "additionalProperties": false
+        "prompt": {"type": "string"}, "depends_on": {"type": "array", "items": {"type": "string"}},
+        "alternative": {"type": "string"},
+        "tool": {"anyOf": [{"type": "null"}, {"type": "object", "properties": {
+          "source": {"type": "string"}, "input": {"type": "string"}, "program": {"type": "string"}
+        }, "required": ["source", "input", "program"], "additionalProperties": false}]}
+      }, "required": ["id", "role", "prompt", "depends_on", "alternative", "tool"], "additionalProperties": false
     }},
     "conclusion": {"type": "string"},
     "question": {"type": "string"},
-    "request_kind": {"type": "string", "enum": ["none", "information", "decision", "credential", "permission"]}
+    "request_kind": {"type": "string", "enum": ["none", "information", "decision", "credential", "permission", "file"]},
+    "assessments": {"type": "array", "items": {"type": "object", "properties": {
+      "hypothesis": {"type": "string"}, "outcome": {"type": "string", "enum": ["supported", "refuted", "inconclusive"]},
+      "reason": {"type": "string"}, "evidence": {"type": "array", "items": {"type": "string"}},
+      "verification": {"type": "array", "items": {"type": "string"}}
+    }, "required": ["hypothesis", "outcome", "reason", "evidence", "verification"], "additionalProperties": false}},
+    "gaps": {"type": "array", "items": {"type": "string"}}
   },
-  "required": ["action", "reason", "tasks", "conclusion", "question", "request_kind"],
+  "required": ["action", "reason", "tasks", "conclusion", "question", "request_kind", "assessments", "gaps"],
   "additionalProperties": false
 }`)
 
@@ -36,7 +46,7 @@ var researchSchema = json.RawMessage(`{
     "findings": {"type": "string"},
     "reason": {"type": "string"},
     "question": {"type": "string"},
-    "request_kind": {"type": "string", "enum": ["none", "information", "decision", "credential", "permission"]},
+    "request_kind": {"type": "string", "enum": ["none", "information", "decision", "credential", "permission", "file"]},
     "artifacts": {"type": "array", "items": {
       "type": "object", "properties": {
         "name": {"type": "string"},
@@ -81,6 +91,11 @@ func finishTask(project *model.State, task *model.Task, text string) {
 			return
 		}
 		for i := range outcome.Artifacts {
+			artifact := outcome.Artifacts[i]
+			if artifact.Name == "operator-file" || reservedToolArtifact(artifact.Name) {
+				blockTask(task, "invalid research artifact: reserved name "+artifact.Name)
+				return
+			}
 			outcome.Artifacts[i].Attempt = task.Attempts
 		}
 		switch {
@@ -107,10 +122,11 @@ func finishTask(project *model.State, task *model.Task, text string) {
 	task.Status = "done"
 	switch decision.Action {
 	case "continue":
+		applyAlternatives(project, decision.Tasks)
 		for _, proposal := range decision.Tasks {
 			project.Tasks = append(project.Tasks, model.Task{
 				ID: proposal.ID, Role: proposal.Role, Prompt: proposal.Prompt, DependsOn: proposal.DependsOn,
-				Kind: "research", Status: "pending",
+				Kind: "research", Status: "pending", Tool: proposal.Tool, Alternative: proposal.Alternative,
 			})
 		}
 	case "conclude":
@@ -120,6 +136,8 @@ func finishTask(project *model.State, task *model.Task, text string) {
 	case "request_input":
 		task.RequestKind, _ = requestKind(decision.Action, decision.RequestKind)
 		blockTask(task, decision.Question)
+	case "wait":
+		project.Status, project.Reason = "blocked", decision.Reason
 	}
 }
 
@@ -159,7 +177,13 @@ func validateDecision(project *model.State, task *model.Task, decision model.Dec
 	if decision.Action != "request_input" && decision.Question != "" {
 		return errors.New("a question requires request_input")
 	}
+	if decision.Action != "conclude" && decision.Action != "insufficient" && (len(decision.Assessments) != 0 || len(decision.Gaps) != 0) {
+		return errors.New("hypothesis assessments and gaps are only permitted in terminal decisions")
+	}
 	if _, err := requestKind(decision.Action, decision.RequestKind); err != nil {
+		return err
+	}
+	if err := validateQualityDecision(project, task, decision); err != nil {
 		return err
 	}
 	switch decision.Action {
@@ -180,6 +204,16 @@ func validateDecision(project *model.State, task *model.Task, decision model.Dec
 		return errors.New("conclusion requires completed research evidence")
 	case "insufficient":
 		return nil
+	case "wait":
+		if !project.Config.Quality.Enabled() || task.Kind != "review" || decision.Conclusion != "" {
+			return errors.New("wait requires a quality-policy review and empty conclusion")
+		}
+		for _, previous := range project.Tasks {
+			if previous.Kind == "research" && (previous.Status == "blocked" || previous.Status == "failed") {
+				return nil
+			}
+		}
+		return errors.New("wait requires unresolved research")
 	case "request_input":
 		if strings.TrimSpace(decision.Question) == "" || decision.Conclusion != "" {
 			return errors.New("request_input requires a question and empty conclusion")
@@ -201,7 +235,7 @@ func requestKind(action, kind string) (string, error) {
 	case "":
 		// Persisted responses from the earlier schema are informational requests.
 		return "information", nil
-	case "information", "decision", "credential", "permission":
+	case "information", "decision", "credential", "permission", "file":
 		return kind, nil
 	default:
 		return "", fmt.Errorf("invalid operator request category %q", kind)
@@ -220,6 +254,15 @@ func validateArtifacts(artifacts []model.Artifact) error {
 		seen[artifact.Name] = true
 	}
 	return nil
+}
+
+func reservedToolArtifact(name string) bool {
+	switch name {
+	case "manifest", "statistics", "computed", "dataset":
+		return true
+	default:
+		return false
+	}
 }
 
 // Retain accepted evidence from an earlier partial result when an operator
@@ -255,6 +298,7 @@ func validateProposals(project *model.State, current *model.Task, proposals []mo
 		existing[task.ID] = task
 	}
 	graph := make(map[string][]string, len(proposals))
+	alternatives := make(map[string]string)
 	for _, proposal := range proposals {
 		if !model.ValidID(proposal.ID) || strings.HasPrefix(proposal.ID, "orchestrator-") {
 			return fmt.Errorf("invalid or reserved proposed task ID %q", proposal.ID)
@@ -270,6 +314,30 @@ func validateProposals(project *model.State, current *model.Task, proposals []mo
 		}
 		if strings.TrimSpace(proposal.Prompt) == "" {
 			return fmt.Errorf("task %q requires a prompt", proposal.ID)
+		}
+		if duplicateProposal(project, proposal, proposals) {
+			return fmt.Errorf("duplicate research proposal %q", proposal.ID)
+		}
+		if proposal.Alternative != "" {
+			old, ok := existing[proposal.Alternative]
+			if current.Kind != "review" || !ok || old.Kind != "research" || (old.Status != "blocked" && old.Status != "failed") {
+				return fmt.Errorf("alternative %q must identify a blocked research task", proposal.Alternative)
+			}
+			if _, duplicate := alternatives[proposal.Alternative]; duplicate {
+				return fmt.Errorf("multiple alternatives for task %q", proposal.Alternative)
+			}
+			alternatives[proposal.Alternative] = proposal.ID
+		}
+		if proposal.Tool != nil {
+			if err := project.Config.Tools.ValidateCall(*proposal.Tool); err != nil {
+				return fmt.Errorf("task %q: %w", proposal.ID, err)
+			}
+			if project.Config.Quality.Enabled() && proposal.Role == project.Config.Quality.VerifierRole && proposal.Tool.Input != "" {
+				_, name, _ := strings.Cut(proposal.Tool.Input, "/")
+				if name != "dataset" && name != "operator-file" {
+					return fmt.Errorf("verification task %q requires raw input", proposal.ID)
+				}
+			}
 		}
 		graph[proposal.ID] = proposal.DependsOn
 	}
@@ -288,6 +356,41 @@ func validateProposals(project *model.State, current *model.Task, proposals []mo
 			}
 			if _, ok := graph[dependency]; !ok {
 				return fmt.Errorf("unknown dependency %q", dependency)
+			}
+		}
+		if err := validateToolDependency(proposal, existing, seen); err != nil {
+			return err
+		}
+		if project.Config.Quality.Enabled() && proposal.Role == project.Config.Quality.VerifierRole {
+			if len(proposal.DependsOn) == 0 {
+				return fmt.Errorf("verification task %q requires evidence dependencies", proposal.ID)
+			}
+			hasEvidence := false
+			for _, dependency := range proposal.DependsOn {
+				if old, ok := existing[dependency]; ok && old.Kind == "research" && old.Role != proposal.Role {
+					hasEvidence = true
+				}
+				for _, planned := range proposals {
+					if planned.ID == dependency && planned.Role != proposal.Role {
+						hasEvidence = true
+					}
+				}
+			}
+			if !hasEvidence {
+				return fmt.Errorf("verification task %q requires an independent research dependency", proposal.ID)
+			}
+		}
+	}
+	for _, task := range project.Tasks {
+		for _, dependency := range task.DependsOn {
+			if _, replaced := alternatives[dependency]; !replaced {
+				continue
+			}
+			if task.Status == "superseded" || alternatives[task.ID] != "" {
+				continue
+			}
+			if task.Status != "pending" || reserved(&task) || task.ToolDone {
+				return fmt.Errorf("cannot safely replace dependency of task %q", task.ID)
 			}
 		}
 	}
@@ -319,6 +422,51 @@ func validateProposals(project *model.State, current *model.Task, proposals []mo
 		}
 	}
 	return nil
+}
+
+func validateToolDependency(proposal model.Proposal, existing map[string]model.Task, dependencies map[string]bool) error {
+	if proposal.Tool == nil || proposal.Tool.Input == "" {
+		return nil
+	}
+	id, name, ok := strings.Cut(proposal.Tool.Input, "/")
+	if !ok || !model.ValidID(id) || !model.ValidID(name) || !dependencies[id] {
+		return fmt.Errorf("tool input %q must identify an artifact of a direct dependency", proposal.Tool.Input)
+	}
+	if task, ok := existing[id]; ok {
+		for _, artifact := range task.Artifacts {
+			if artifact.Name == name && (artifact.Format == "json" || artifact.Format == "csv") {
+				return nil
+			}
+		}
+		return fmt.Errorf("tool input %q references a missing or non-numerical artifact", proposal.Tool.Input)
+	}
+	return nil
+}
+
+func applyAlternatives(project *model.State, proposals []model.Proposal) {
+	for _, proposal := range proposals {
+		if proposal.Alternative == "" {
+			continue
+		}
+		findTask(project, proposal.Alternative).Status = "superseded"
+		for i := range project.Tasks {
+			task := &project.Tasks[i]
+			if task.Status != "pending" {
+				continue
+			}
+			for j, dependency := range task.DependsOn {
+				if dependency == proposal.Alternative {
+					task.DependsOn[j] = proposal.ID
+				}
+			}
+			if task.Tool != nil {
+				id, name, _ := strings.Cut(task.Tool.Input, "/")
+				if id == proposal.Alternative {
+					task.Tool.Input = proposal.ID + "/" + name
+				}
+			}
+		}
+	}
 }
 
 func proposalCapacity(project *model.State) int {
