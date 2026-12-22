@@ -2,10 +2,12 @@
 package model
 
 import (
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -86,41 +88,58 @@ func (c Config) Validate() error {
 }
 
 type Task struct {
-	Tool          *ToolCall  `json:"tool,omitempty"`
-	Alternative   string     `json:"alternative,omitempty"`
-	Interruption  string     `json:"interruption,omitempty"`
-	ToolDone      bool       `json:"tool_done,omitempty"`
-	ToolGrant     string     `json:"tool_grant,omitempty"`
-	BlockedReview bool       `json:"blocked_review,omitempty"`
-	Failures      int        `json:"failures,omitempty"`
-	ID            string     `json:"id"`
-	Role          string     `json:"role"`
-	Kind          string     `json:"kind"`
-	Prompt        string     `json:"prompt"`
-	Status        string     `json:"status"`
-	DependsOn     []string   `json:"depends_on,omitempty"`
-	ThreadID      string     `json:"thread_id,omitempty"`
-	TurnID        string     `json:"turn_id,omitempty"`
-	Result        string     `json:"result,omitempty"`
-	Error         string     `json:"error,omitempty"`
-	Input         string     `json:"input,omitempty"`
-	RequestKind   string     `json:"request_kind,omitempty"`
-	Artifacts     []Artifact `json:"artifacts,omitempty"`
-	PriorResult   string     `json:"prior_result,omitempty"`
-	Attempts      int        `json:"attempts"`
+	Tool              *ToolCall  `json:"tool,omitempty"`
+	Alternative       string     `json:"alternative,omitempty"`
+	Interruption      string     `json:"interruption,omitempty"`
+	ToolDone          bool       `json:"tool_done,omitempty"`
+	ToolAttempt       int        `json:"tool_attempt,omitempty"`
+	CollectionWaiting string     `json:"collection_waiting,omitempty"`
+	ToolGrant         string     `json:"tool_grant,omitempty"`
+	BlockedReview     bool       `json:"blocked_review,omitempty"`
+	Failures          int        `json:"failures,omitempty"`
+	ID                string     `json:"id"`
+	Role              string     `json:"role"`
+	Kind              string     `json:"kind"`
+	Prompt            string     `json:"prompt"`
+	Status            string     `json:"status"`
+	DependsOn         []string   `json:"depends_on,omitempty"`
+	ThreadID          string     `json:"thread_id,omitempty"`
+	TurnID            string     `json:"turn_id,omitempty"`
+	Result            string     `json:"result,omitempty"`
+	Error             string     `json:"error,omitempty"`
+	Input             string     `json:"input,omitempty"`
+	RequestKind       string     `json:"request_kind,omitempty"`
+	Artifacts         []Artifact `json:"artifacts,omitempty"`
+	PriorResult       string     `json:"prior_result,omitempty"`
+	Attempts          int        `json:"attempts"`
 }
 
 // Artifact is an independently exportable research result supplied by an agent.
 type Artifact struct {
-	Name    string `json:"name"`
-	Format  string `json:"format"`
-	Content string `json:"content"`
-	Attempt int    `json:"attempt,omitempty"`
+	Name     string `json:"name"`
+	Format   string `json:"format"`
+	Content  string `json:"content"`
+	Attempt  int    `json:"attempt,omitempty"`
+	Encoding string `json:"encoding,omitempty"`
 }
 
 func (a Artifact) Validate() error {
 	if !ValidID(a.Name) || strings.TrimSpace(a.Content) == "" {
 		return errors.New("artifact requires a safe name and nonempty content")
+	}
+	if a.Encoding != "" {
+		if a.Encoding != "base64" {
+			return errors.New("unsupported artifact encoding")
+		}
+		switch a.Format {
+		case "png", "jpg", "pdf", "parquet", "bin":
+		default:
+			return errors.New("base64 requires a binary artifact format")
+		}
+		if _, err := base64.StdEncoding.Strict().DecodeString(a.Content); err != nil {
+			return errors.New("invalid base64 artifact")
+		}
+		return nil
 	}
 	switch a.Format {
 	case "json":
@@ -128,10 +147,14 @@ func (a Artifact) Validate() error {
 			return errors.New("artifact contains invalid JSON")
 		}
 	case "csv":
-		if _, err := csv.NewReader(strings.NewReader(a.Content)).ReadAll(); err != nil {
-			return fmt.Errorf("artifact contains invalid CSV: %w", err)
+		reader:=csv.NewReader(strings.NewReader(a.Content))
+		reader.ReuseRecord=true
+		for{
+			_,err:=reader.Read()
+			if err==io.EOF{break}
+			if err!=nil{return fmt.Errorf("artifact contains invalid CSV: %w",err)}
 		}
-	case "md":
+	case "md", "py", "txt":
 	default:
 		return fmt.Errorf("unsupported artifact format %q", a.Format)
 	}

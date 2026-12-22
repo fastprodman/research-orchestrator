@@ -3,6 +3,7 @@ package store
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -183,6 +184,31 @@ func (s *Store) Read(id string) (*model.State, error) {
 }
 
 func (s *Store) List() ([]*model.State, error) {
+	return s.list(s.Read)
+}
+
+// ReadConfigState is the lightweight view used by the independent collector.
+// It avoids hydrating all immutable datasets during periodic configuration reads.
+func (s *Store) ReadConfigState(id string)(*model.State,error){
+	if !model.ValidID(id){return nil,fmt.Errorf("invalid project ID %q",id)}
+	data,err:=os.ReadFile(s.stateFile(id))
+	if err!=nil{return nil,err}
+	var state model.State
+	var view struct{
+		ID string `json:"id"`
+		Config model.Config `json:"config"`
+		Status string `json:"status"`
+	}
+	if err=json.Unmarshal(data,&view);err!=nil{return nil,err}
+	if view.ID!=id{return nil,errors.New("project identity mismatch")}
+	if err=view.Config.Validate();err!=nil{return nil,err}
+	state.ID,state.Config,state.Status=view.ID,view.Config,view.Status
+	return &state,nil
+}
+
+func(s *Store) ListConfigStates()([]*model.State,error){return s.list(s.ReadConfigState)}
+
+func (s *Store) list(read func(string)(*model.State,error)) ([]*model.State,error){
 	entries, err := os.ReadDir(filepath.Join(s.root, "projects"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -195,7 +221,7 @@ func (s *Store) List() ([]*model.State, error) {
 		if !entry.IsDir() || !model.ValidID(entry.Name()) {
 			continue
 		}
-		state, err := s.Read(entry.Name())
+		state, err := read(entry.Name())
 		if err != nil {
 			return nil, err
 		}
@@ -262,7 +288,14 @@ func (s *Store) Export(state *model.State) error {
 				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 					return err
 				}
-				if err := writeFile(path, []byte(dataset.Content)); err != nil {
+				content := []byte(dataset.Content)
+				if dataset.Encoding == "base64" {
+					content, err = base64.StdEncoding.Strict().DecodeString(dataset.Content)
+					if err != nil {
+						return err
+					}
+				}
+				if err := writeFile(path, content); err != nil {
 					return err
 				}
 			}
@@ -543,6 +576,7 @@ func apply(state *model.State, control Control) bool {
 				task.ThreadID, task.TurnID, task.Result = "", "", ""
 			} else if control.Action == "restart" && !isQuestion {
 				task.ThreadID, task.TurnID, task.Result = "", "", ""
+				task.ToolAttempt = 0
 				var retained []model.Artifact
 				for _, artifact := range task.Artifacts {
 					if artifact.Name == operatorFileName || task.ToolDone {

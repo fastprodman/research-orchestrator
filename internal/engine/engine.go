@@ -41,6 +41,7 @@ type Options struct {
 	WaitForInput bool
 	// ResolveCredential returns operator-provisioned material only to the trusted tool broker.
 	ResolveCredential func(project, source string, config model.Source) (string, error)
+	ResolveCollection func(project, source string) (model.Artifact, error)
 	executeTool       toolExecutor
 }
 
@@ -50,10 +51,11 @@ type jobKey struct {
 }
 
 type checkpoint struct {
-	key      jobKey
-	threadID string
-	turnID   string
-	ack      chan error
+	key       jobKey
+	threadID  string
+	turnID    string
+	ack       chan error
+	artifacts []model.Artifact
 }
 
 type jobResult struct {
@@ -99,6 +101,7 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	active := make(map[jobKey]bool)
+	toolJobs := make(map[jobKey]bool)
 	cancels := make(map[jobKey]context.CancelFunc)
 	reconciling := make(map[jobKey]bool)
 	refresh := true
@@ -133,7 +136,10 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 				if runCtx.Err() != nil {
 					break
 				}
-				changed := advance(project, activeProjects[project.ID])
+				changed := resumeCollection(project, options)
+				if advance(project, activeProjects[project.ID]) {
+					changed = true
+				}
 				if changed {
 					if err := storage.Save(project); err != nil {
 						stop(err)
@@ -159,6 +165,9 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 			cause := ""
 			if p.Status == "paused" {
 				cause = "operator pause"
+			} else if toolJobs[key] {
+				// Local approved work has no subscription consumption.
+				continue
 			} else if account.reason(p) != "" {
 				cause = "quota: " + account.reason(p)
 			} else if remaining == 0 {
@@ -189,7 +198,8 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 					if (project.Status != "running" && project.Status != "paused") || activeProjects[project.ID] >= project.Config.Limits.MaxConcurrent {
 						continue
 					}
-					task := nextTask(project, active, retryAfter)
+					generationAllowed:=account.reason(project)==""&&len(active)-len(toolJobs)<account.status.Capacity
+					task := nextTask(project, active, retryAfter,!generationAllowed)
 					if task == nil {
 						continue
 					}
@@ -200,7 +210,7 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 					// A runtime recovering an existing thread must only observe its
 					// history; it may not start a new turn. Let that recovery proceed
 					// even while subscription generation is stopped by quota.
-					if task.ThreadID == "" {
+					if task.ThreadID == "" && !needsTool(task) {
 						if reason := account.reason(project); reason != "" {
 							if project.Reason != reason {
 								project.Reason = reason
@@ -211,14 +221,14 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 							}
 							continue
 						}
-						if len(active) >= account.status.Capacity {
+						if len(active)-len(toolJobs) >= account.status.Capacity {
 							continue
 						}
 					}
 					key := jobKey{project.ID, task.ID}
-					if task.Tool != nil && !task.ToolDone && task.ThreadID == "" {
+					if needsTool(task) {
 						jobCtx, cancelTool := context.WithCancel(runCtx)
-						if blocked, err := prepareTool(jobCtx, storage, project, task, options, key, results); err != nil {
+						if blocked, err := prepareTool(jobCtx, storage, project, task, options, key, checkpoints, results); err != nil {
 							cancelTool()
 							stop(err)
 							break
@@ -234,6 +244,7 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 						}
 						cancels[key] = cancelTool
 						active[key] = true
+						toolJobs[key]=true
 						activeProjects[project.ID]++
 						selected = true
 						nextProject = (index + 1) % len(projects)
@@ -314,6 +325,16 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 			task := findTask(project, cp.key.task)
 			if task == nil {
 				err = fmt.Errorf("checkpoint for missing task %s", cp.key.task)
+			} else if len(cp.artifacts) > 0 {
+				if task.ToolAttempt <= 0 || task.Status != "preparing" {
+					err = errors.New("artifact checkpoint outside tool attempt")
+				} else {
+					for i := range cp.artifacts {
+						cp.artifacts[i].Attempt = task.ToolAttempt
+					}
+					task.Artifacts = mergeArtifacts(task.Artifacts, cp.artifacts)
+					err = storage.Save(project)
+				}
 			} else if (task.ThreadID != "" && cp.threadID != task.ThreadID) || (task.TurnID != "" && cp.turnID != task.TurnID) {
 				err = fmt.Errorf("checkpoint would replace persisted session for task %s", cp.key.task)
 			} else {
@@ -330,6 +351,7 @@ func Run(ctx context.Context, storage Storage, runtime Runtime, options Options)
 				delete(cancels, result.key)
 			}
 			delete(active, result.key)
+			delete(toolJobs,result.key)
 			delete(reconciling, result.key)
 			refresh = true
 			activeProjects[result.key.project]--
@@ -438,7 +460,7 @@ func runJob(ctx context.Context, runtime Runtime, request model.RunRequest, time
 	}
 	result, err := runtime.Run(ctx, request, func(threadID, turnID string) error {
 		ack := make(chan error, 1)
-		checkpoints <- checkpoint{key, threadID, turnID, ack}
+		checkpoints <- checkpoint{key: key, threadID: threadID, turnID: turnID, ack: ack}
 		return <-ack
 	})
 	results <- jobResult{key: key, result: result, err: err}
@@ -494,8 +516,11 @@ func reserved(task *model.Task) bool {
 	return task.Status == "running" || task.ThreadID != "" || task.TurnID != ""
 }
 
-func nextTask(project *model.State, active map[jobKey]bool, retryAfter map[jobKey]time.Time) *model.Task {
+func needsTool(task *model.Task)bool{return task.Tool!=nil&&!task.ToolDone&&task.ThreadID==""}
+
+func nextTask(project *model.State, active map[jobKey]bool, retryAfter map[jobKey]time.Time, preferTools bool) *model.Task {
 	var candidate *model.Task
+	var toolCandidate *model.Task
 	for i := range project.Tasks {
 		task := &project.Tasks[i]
 		key := jobKey{project.ID, task.ID}
@@ -506,11 +531,13 @@ func nextTask(project *model.State, active map[jobKey]bool, retryAfter map[jobKe
 			if task.ThreadID != "" {
 				return task
 			}
+			if toolCandidate==nil&&needsTool(task){toolCandidate=task}
 			if candidate == nil {
 				candidate = task
 			}
 		}
 	}
+	if preferTools&&toolCandidate!=nil{return toolCandidate}
 	return candidate
 }
 
@@ -656,16 +683,14 @@ func makeRequest(project *model.State, task model.Task, workDir string) model.Ru
 		prompt += "\nCorrect the previous invalid response. Controller " + clipped(task.Interruption, 1024)
 	}
 	prompt += "\nUse empty assessments and gaps unless evaluating configured hypotheses. Use tool=null and alternative an empty string on ordinary proposals. Use lowercase identifiers containing only letters, digits, underscores and hyphens."
-	if task.Kind != "research" {
-		prompt += toolPrompt(project.Config)
-	}
+	prompt += toolPrompt(project.Config)
 	if task.Tool != nil && task.ToolDone {
 		prompt += "\nReview the actual tool outputs above and their provenance. Report any limitations or unavailable data. Never invent missing results."
 	}
 	prompt += "\nFor a needed data file use request_kind=file. Data previews can be truncated. Use the numerical tool on the full artifact for quantitative claims."
 	request := model.RunRequest{ProjectID: project.ID, Task: task, Role: project.Config.Roles[task.Role], Prompt: prompt, WorkDir: workDir, WebSearch: project.Config.WebSearch}
 	if task.Kind == "research" {
-		request.Prompt += "\nReturn structured research outcome. For findings, write findings with source references, evidence, uncertainty, limitations and any work still needed. Include optional independent artifacts such as JSON or CSV datasets or Markdown evidence reports. Each artifact must have a unique lowercase identifier as name, a format, and valid content for that format. Never include secret values. If research requires operator input, use request_input with a specific non-secret research question and its category. Use empty strings for unused text fields and an empty array when there are no artifacts."
+		request.Prompt += "\nReturn structured research outcome. For findings, write findings with source references, evidence, uncertainty, limitations and any work still needed. Include optional independent artifacts such as JSON or CSV datasets or Markdown evidence reports. Each artifact must have a unique lowercase identifier as name, a format, and valid content for that format. Never include secret values. If research requires operator input, use request_input with a specific non-secret research question and its category. To refine or execute another approved tool, use experiment with current findings, next_tool and next_prompt. Otherwise next_tool=null and next_prompt empty. Use empty strings for unused text fields and an empty array when there are no artifacts."
 		request.Schema = researchSchema
 	} else {
 		request.Prompt += fmt.Sprintf("\nAvailable research roles: %s. Maximum new research tasks in a continue decision: %d. Return a decision. For continue, propose a nonempty DAG of new research tasks with unique IDs. For conclude, provide an evidence-based conclusion. For insufficient, provide the reason. For request_input, provide a specific non-secret research question. Use empty strings and an empty array for unused fields.", roleNames(project.Config.Roles), proposalCapacity(project))

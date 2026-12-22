@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -18,7 +17,6 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"research-orchestrator/internal/model"
 )
@@ -44,9 +42,16 @@ func Execute(ctx context.Context, tools model.Tools, call model.ToolCall, input 
 // ExecuteWithCredential accepts an externally resolved credential only for a
 // source explicitly configured to use one. The secret never becomes an artifact.
 func ExecuteWithCredential(ctx context.Context, tools model.Tools, call model.ToolCall, input *model.Artifact, secret string) ([]model.Artifact, error) {
+	return ExecuteWithCheckpoint(ctx, tools, call, input, secret, nil, nil)
+}
+
+// ExecuteWithCheckpoint persists each completed acquisition page before starting
+// the next request. Prior page/record pairs are verified against the request and
+// reused on a controller restart. The callback receives only a new page pair.
+func ExecuteWithCheckpoint(ctx context.Context, tools model.Tools, call model.ToolCall, input *model.Artifact, secret string, prior []model.Artifact, checkpoint func([]model.Artifact) error) ([]model.Artifact, error) {
 	client := secureClient()
 	defer client.CloseIdleConnections()
-	return execute(ctx, tools, call, input, secret, client)
+	return executeCheckpoint(ctx, tools, call, input, secret, client, prior, checkpoint)
 }
 
 type artifactDigest struct {
@@ -72,15 +77,24 @@ type manifest struct {
 }
 
 func execute(ctx context.Context, tools model.Tools, call model.ToolCall, input *model.Artifact, secret string, client *http.Client) ([]model.Artifact, error) {
+	return executeCheckpoint(ctx, tools, call, input, secret, client, nil, nil)
+}
+
+func executeCheckpoint(ctx context.Context, tools model.Tools, call model.ToolCall, input *model.Artifact, secret string, client *http.Client, prior []model.Artifact, checkpoint func([]model.Artifact) error) ([]model.Artifact, error) {
 	if err := tools.ValidateCall(call); err != nil {
 		return nil, err
 	}
 	if (input == nil) != (call.Input == "") {
 		return nil, errors.New("resolved input artifact disagrees with the tool call")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	timeout := 45 * time.Second
+	if tools.Sources[call.Source].Acquisition != nil {
+		timeout = 24 * time.Hour
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var artifacts []model.Artifact
+	var secrets []string
 	record := manifest{Version: 1, Source: call.Source, Input: call.Input, Program: call.Program}
 	if call.Source != "" {
 		source := tools.Sources[call.Source]
@@ -97,19 +111,39 @@ func execute(ctx context.Context, tools model.Tools, call model.ToolCall, input 
 			if strings.ContainsAny(secret, "\r\n") || strings.TrimSpace(secret) != secret || len(secret) > 8192 {
 				return nil, errors.New("configured credential is invalid")
 			}
-			if containsSecret(source.URL, secret) || containsSecret(call.Program, secret) {
+			config := model.AcquisitionConfig{}
+			if source.Acquisition != nil {
+				config = *source.Acquisition
+			}
+			secrets = secretParts(secret, config)
+			if revealsSecret(source.URL, secrets) || revealsSecret(call.Program, secrets) {
 				return nil, errors.New("credential appears outside the authorized request header")
 			}
 		}
-		artifact, err := acquire(ctx, client, source, secret)
+		var err error
+		if source.Acquisition != nil {
+			artifacts, input, err = acquireAll(ctx, client, source, call, secret, prior, checkpoint)
+			if err == nil && input != nil {
+				artifacts = append(artifacts, *input)
+			}
+			if err == nil && input == nil && call.Program != "" {
+				err = errors.New("acquired pages cannot be merged for numerical input; use individual page artifacts")
+			}
+			record.Version = 2
+		} else {
+			var artifact model.Artifact
+			artifact, err = acquire(ctx, client, source, secret)
+			if err == nil {
+				artifacts = append(artifacts, artifact)
+				input = &artifact
+			}
+		}
 		if err != nil {
 			if errors.Is(err, errCredentialRejected) {
 				return nil, &CredentialRequiredError{Source: call.Source}
 			}
 			return nil, err
 		}
-		artifacts = append(artifacts, artifact)
-		input = &artifact
 		fetched := time.Now().UTC()
 		record.SourceURL, record.FetchedAt = source.URL, &fetched
 	} else if secret != "" {
@@ -125,7 +159,7 @@ func execute(ctx context.Context, tools model.Tools, call model.ToolCall, input 
 	if call.Program != "" {
 		computed, err := compute(ctx, call.Program, input)
 		if err != nil {
-			if secret != "" && containsSecret(err.Error(), secret) {
+			if revealsSecret(err.Error(), secrets) {
 				return nil, errors.New("numerical program failed for acquired dataset")
 			}
 			return nil, err
@@ -133,7 +167,7 @@ func execute(ctx context.Context, tools model.Tools, call model.ToolCall, input 
 		artifacts = append(artifacts, computed...)
 	}
 	for _, artifact := range artifacts {
-		if secret != "" && containsSecret(artifact.Content, secret) {
+		if revealsSecret(artifact.Content, secrets) {
 			return nil, errors.New("source credential appears in tool output")
 		}
 		record.Outputs = append(record.Outputs, digest(artifact))
@@ -142,7 +176,7 @@ func execute(ctx context.Context, tools model.Tools, call model.ToolCall, input 
 	if err != nil {
 		return nil, err
 	}
-	if secret != "" && containsSecret(string(manifestData), secret) {
+	if revealsSecret(string(manifestData), secrets) {
 		return nil, errors.New("source credential appears in tool provenance")
 	}
 	artifacts = append(artifacts, model.Artifact{Name: "manifest", Format: "json", Content: string(manifestData)})
@@ -150,13 +184,7 @@ func execute(ctx context.Context, tools model.Tools, call model.ToolCall, input 
 }
 
 func validateData(artifact model.Artifact) error {
-	if artifact.Format != "csv" && artifact.Format != "json" {
-		return errors.New("numerical input must be JSON or CSV")
-	}
-	if len(artifact.Content) > MaxDataBytes || !utf8.ValidString(artifact.Content) {
-		return errors.New("dataset is too large or contains invalid UTF-8")
-	}
-	return artifact.Validate()
+	return validateDataLimit(artifact, model.MaxAcquisitionBytes)
 }
 
 func containsSecret(text, secret string) bool {
@@ -220,47 +248,11 @@ func publicAddresses(addresses []netip.Addr) bool {
 }
 
 func acquire(ctx context.Context, client *http.Client, source model.Source, secret string) (model.Artifact, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source.URL, nil)
+	endpoint, err := url.Parse(source.URL)
 	if err != nil {
 		return model.Artifact{}, errors.New("unable to construct configured source request")
 	}
-	if source.Format == "csv" {
-		request.Header.Set("Accept", "text/csv")
-	} else {
-		request.Header.Set("Accept", "application/json")
-	}
-	if secret != "" {
-		request.Header.Set("Authorization", "Bearer "+secret)
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		// Transport errors may contain credential-bearing headers or URLs.
-		return model.Artifact{}, errors.New("configured source request failed")
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if secret != "" && (response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden) {
-			return model.Artifact{}, errCredentialRejected
-		}
-		return model.Artifact{}, fmt.Errorf("configured source returned HTTP %d", response.StatusCode)
-	}
-	if response.ContentLength > MaxDataBytes {
-		return model.Artifact{}, errors.New("source response exceeds dataset limit")
-	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, MaxDataBytes+1))
-	if err != nil || len(data) > MaxDataBytes {
-		return model.Artifact{}, errors.New("source response could not be read within the dataset limit")
-	}
-	content := string(data)
-	if secret != "" && datasetContainsSecret(content, source.Format, secret) {
-		return model.Artifact{}, errors.New("source response reflects the configured credential")
-	}
-	artifact := model.Artifact{Name: "dataset", Format: source.Format, Content: content}
-	if err := validateData(artifact); err != nil {
-		// Never expose raw data or parse-error excerpts from an external API.
-		return model.Artifact{}, errors.New("source returned an invalid dataset")
-	}
-	return artifact, nil
+	return getPage(ctx, client, endpoint, source, model.AcquisitionConfig{}, secret, MaxDataBytes, nil)
 }
 
 func datasetContainsSecret(content, format, secret string) bool {

@@ -10,10 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
 	"research-orchestrator/internal/codex"
+	"research-orchestrator/internal/collection"
 	"research-orchestrator/internal/credential"
 	"research-orchestrator/internal/engine"
 	"research-orchestrator/internal/model"
@@ -43,6 +45,8 @@ func execute(args []string, out io.Writer) error {
   usage                             read current subscription allocation and budget
   policy [POLICY.json]              show or set account limits
   provision PROJECT SOURCE          store a bearer token from stdin with Windows DPAPI
+  collect [--watch]                 acquire configured scheduled sources without model turns
+  collections                       show collection snapshots and checkpoints
   file PROJECT TASK PATH            provide a CSV, JSON or Markdown data file
   run [--concurrency N] [--poll DURATION] [--once] --confirm-auto-reload-disabled
                                     execute eligible work across all projects
@@ -74,6 +78,36 @@ func execute(args []string, out io.Writer) error {
 	}
 	command, args := args[0], args[1:]
 	switch command {
+	case "collect":
+		flags := flag.NewFlagSet("collect", flag.ContinueOnError)
+		flags.SetOutput(out)
+		watch := flags.Bool("watch", false, "continue collecting at configured intervals")
+		if err := flags.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		if flags.NArg() != 0 {
+			return errors.New("collect accepts only --watch")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		defer stop()
+		vault := credential.Vault{Root: *data}
+		err := collection.Run(ctx, *data, storage.ListConfigStates, vault.Read, *watch, out)
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return nil
+		}
+		return err
+	case "collections":
+		if len(args) != 0 {
+			return errors.New("collections accepts no arguments")
+		}
+		status, err := collection.Status(*data)
+		if err != nil {
+			return err
+		}
+		return printJSON(out, status)
 	case "policy":
 		if len(args) > 1 {
 			return errors.New("policy accepts at most one JSON file")
@@ -172,7 +206,7 @@ func execute(args []string, out io.Writer) error {
 			}
 			for i := range state.Tasks {
 				task := &state.Tasks[i]
-				if task.Tool != nil && !task.ToolDone && task.Tool.Source != "" && cfg.Tools.Sources[task.Tool.Source] != state.Config.Tools.Sources[task.Tool.Source] {
+				if task.Tool != nil && !task.ToolDone && task.Tool.Source != "" && !reflect.DeepEqual(cfg.Tools.Sources[task.Tool.Source], state.Config.Tools.Sources[task.Tool.Source]) {
 					return errors.New("cannot change source configuration while a task depends on access to that source")
 				}
 			}
@@ -372,7 +406,8 @@ func execute(args []string, out io.Writer) error {
 		defer stop()
 		fmt.Fprintln(out, "Scheduler started. Use status from another terminal to monitor progress.")
 		vault := credential.Vault{Root: *data}
-		options := engine.Options{MaxConcurrent: *parallel, PollInterval: *poll, Once: *once, WaitForInput: !*once, ResolveCredential: vault.Read}
+		options := engine.Options{MaxConcurrent: *parallel, PollInterval: *poll, Once: *once, WaitForInput: !*once, ResolveCredential: vault.Read,
+			ResolveCollection: func(project, source string) (model.Artifact, error) { return collection.Latest(*data, project, source) }}
 		err = runScheduler(ctx, storage, *binary, *data, options, out)
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 			fmt.Fprintln(out, "Scheduler stopped. Checkpoints preserved.")

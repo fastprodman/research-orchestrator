@@ -10,6 +10,14 @@ import (
 	"research-orchestrator/internal/model"
 )
 
+const queryParameterSchema = `{"type":"object","properties":{"key":{"type":"string"},"values":{"type":"array","items":{"type":"string"}}},"required":["key","values"],"additionalProperties":false}`
+const toolSchema = `{"anyOf":[{"type":"null"},{"type":"object","properties":{
+	"source":{"type":"string"},"input":{"type":"string"},"program":{"type":"string"},
+	"python":{"type":"string"},"inputs":{"type":"array","items":{"type":"string"}},
+	"parameters":{"type":"array","items":` + queryParameterSchema + `},
+	"batches":{"type":"array","items":{"type":"array","items":` + queryParameterSchema + `}}
+},"required":["source","input","program","python","inputs","parameters","batches"],"additionalProperties":false}]}`
+
 var decisionSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
@@ -20,9 +28,7 @@ var decisionSchema = json.RawMessage(`{
         "id": {"type": "string"}, "role": {"type": "string"},
         "prompt": {"type": "string"}, "depends_on": {"type": "array", "items": {"type": "string"}},
         "alternative": {"type": "string"},
-        "tool": {"anyOf": [{"type": "null"}, {"type": "object", "properties": {
-          "source": {"type": "string"}, "input": {"type": "string"}, "program": {"type": "string"}
-        }, "required": ["source", "input", "program"], "additionalProperties": false}]}
+        "tool": ` + toolSchema + `
       }, "required": ["id", "role", "prompt", "depends_on", "alternative", "tool"], "additionalProperties": false
     }},
     "conclusion": {"type": "string"},
@@ -42,7 +48,9 @@ var decisionSchema = json.RawMessage(`{
 var researchSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
-    "action": {"type": "string", "enum": ["findings", "request_input"]},
+    "action": {"type": "string", "enum": ["findings", "request_input","experiment"]},
+    "next_tool": ` + toolSchema + `,
+    "next_prompt": {"type":"string"},
     "findings": {"type": "string"},
     "reason": {"type": "string"},
     "question": {"type": "string"},
@@ -55,11 +63,13 @@ var researchSchema = json.RawMessage(`{
       }, "required": ["name", "format", "content"], "additionalProperties": false
     }}
   },
-  "required": ["action", "findings", "reason", "question", "request_kind", "artifacts"],
+  "required": ["action", "findings", "reason", "question", "request_kind", "artifacts","next_tool","next_prompt"],
   "additionalProperties": false
 }`)
 
 type researchOutcome struct {
+	NextTool    *model.ToolCall  `json:"next_tool,omitempty"`
+	NextPrompt  string           `json:"next_prompt,omitempty"`
 	Action      string           `json:"action"`
 	Findings    string           `json:"findings"`
 	Reason      string           `json:"reason"`
@@ -98,6 +108,10 @@ func finishTask(project *model.State, task *model.Task, text string) {
 			}
 			outcome.Artifacts[i].Attempt = task.Attempts
 		}
+		if outcome.Action != "experiment" && (outcome.NextTool != nil || outcome.NextPrompt != "") {
+			blockTask(task, "next_tool requires experiment action")
+			return
+		}
 		switch {
 		case outcome.Action == "findings" && strings.TrimSpace(outcome.Findings) != "" && outcome.Question == "":
 			task.Status, task.Result = "done", outcome.Findings
@@ -106,6 +120,24 @@ func finishTask(project *model.State, task *model.Task, text string) {
 			task.RequestKind = kind
 			task.Artifacts = mergeArtifacts(task.Artifacts, outcome.Artifacts)
 			blockTask(task, outcome.Question)
+		case outcome.Action == "experiment" && outcome.NextTool != nil && strings.TrimSpace(outcome.NextPrompt) != "" && strings.TrimSpace(outcome.Findings) != "" && outcome.Question == "":
+			// A research agent can refine its own experiment. Validate the new
+			// task with the same capability and dependency rules as planning.
+			id := fmt.Sprintf("experiment-%d", len(project.Tasks))
+			for findTask(project, id) != nil {
+				id += "x"
+			}
+			deps := append(append([]string(nil), task.DependsOn...), task.ID)
+			proposal := model.Proposal{ID: id, Role: task.Role, Prompt: outcome.NextPrompt, DependsOn: deps, Tool: outcome.NextTool}
+			oldArtifacts := task.Artifacts
+			task.Artifacts = mergeArtifacts(task.Artifacts, outcome.Artifacts)
+			if err := validateProposals(project, task, []model.Proposal{proposal}); err != nil {
+				task.Artifacts = oldArtifacts
+				blockTask(task, "invalid follow-up experiment: "+err.Error())
+				return
+			}
+			task.Status, task.Result = "done", outcome.Findings
+			project.Tasks = append(project.Tasks, model.Task{ID: id, Role: task.Role, Kind: "research", Prompt: proposal.Prompt, DependsOn: deps, Tool: proposal.Tool, Status: "pending"})
 		default:
 			blockTask(task, "invalid research outcome: findings or justified question required")
 		}
@@ -257,8 +289,11 @@ func validateArtifacts(artifacts []model.Artifact) error {
 }
 
 func reservedToolArtifact(name string) bool {
+	if strings.HasPrefix(name, "acquisition-page-") || strings.HasPrefix(name, "acquisition-record-") || strings.HasPrefix(name, "output-") || strings.HasPrefix(name, "snapshot-") {
+		return true
+	}
 	switch name {
-	case "manifest", "statistics", "computed", "dataset":
+	case "manifest", "statistics", "computed", "dataset", "script", "stdout", "stderr", "dependencies":
 		return true
 	default:
 		return false
@@ -300,7 +335,7 @@ func validateProposals(project *model.State, current *model.Task, proposals []mo
 	graph := make(map[string][]string, len(proposals))
 	alternatives := make(map[string]string)
 	for _, proposal := range proposals {
-		if !model.ValidID(proposal.ID) || strings.HasPrefix(proposal.ID, "orchestrator-") {
+		if !model.ValidID(proposal.ID) || strings.HasPrefix(proposal.ID, "orchestrator-") || proposal.ID == "collection" && project.Config.Tools.Python != nil {
 			return fmt.Errorf("invalid or reserved proposed task ID %q", proposal.ID)
 		}
 		if _, ok := existing[proposal.ID]; ok {
@@ -425,20 +460,33 @@ func validateProposals(project *model.State, current *model.Task, proposals []mo
 }
 
 func validateToolDependency(proposal model.Proposal, existing map[string]model.Task, dependencies map[string]bool) error {
-	if proposal.Tool == nil || proposal.Tool.Input == "" {
+	if proposal.Tool == nil {
 		return nil
 	}
-	id, name, ok := strings.Cut(proposal.Tool.Input, "/")
-	if !ok || !model.ValidID(id) || !model.ValidID(name) || !dependencies[id] {
-		return fmt.Errorf("tool input %q must identify an artifact of a direct dependency", proposal.Tool.Input)
+	selectors := append([]string(nil), proposal.Tool.Inputs...)
+	if proposal.Tool.Input != "" {
+		selectors = append(selectors, proposal.Tool.Input)
 	}
-	if task, ok := existing[id]; ok {
-		for _, artifact := range task.Artifacts {
-			if artifact.Name == name && (artifact.Format == "json" || artifact.Format == "csv") {
-				return nil
+	for _, selector := range selectors {
+		id, name, ok := strings.Cut(selector, "/")
+		if proposal.Tool.Python != "" && id == "collection" && ok && model.ValidID(name) {
+			continue
+		}
+		if !ok || !model.ValidID(id) || !model.ValidID(name) || !dependencies[id] {
+			return fmt.Errorf("tool input %q must identify an artifact of a direct dependency", selector)
+		}
+		if task, ok := existing[id]; ok {
+			found := false
+			for _, artifact := range task.Artifacts {
+				if artifact.Name == name && (proposal.Tool.Python != "" || artifact.Format == "json" || artifact.Format == "csv") {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("tool input %q references a missing or unsupported artifact", selector)
 			}
 		}
-		return fmt.Errorf("tool input %q references a missing or non-numerical artifact", proposal.Tool.Input)
 	}
 	return nil
 }
@@ -463,6 +511,12 @@ func applyAlternatives(project *model.State, proposals []model.Proposal) {
 				id, name, _ := strings.Cut(task.Tool.Input, "/")
 				if id == proposal.Alternative {
 					task.Tool.Input = proposal.ID + "/" + name
+				}
+				for i, selector := range task.Tool.Inputs {
+					id, name, _ := strings.Cut(selector, "/")
+					if id == proposal.Alternative {
+						task.Tool.Inputs[i] = proposal.ID + "/" + name
+					}
 				}
 			}
 		}

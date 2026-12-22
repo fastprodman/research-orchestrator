@@ -15,21 +15,27 @@ import (
 type Tools struct {
 	Sources map[string]Source `json:"sources,omitempty"`
 	Compute bool              `json:"compute,omitempty"`
+	Python  *PythonConfig     `json:"python,omitempty"`
 }
 
 type Source struct {
-	URL               string `json:"url"`
-	Format            string `json:"format"`
-	CredentialEnv     string `json:"credential_env,omitempty"`
-	RequirePermission bool   `json:"require_permission,omitempty"`
+	Acquisition       *AcquisitionConfig `json:"acquisition,omitempty"`
+	URL               string             `json:"url"`
+	Format            string             `json:"format"`
+	CredentialEnv     string             `json:"credential_env,omitempty"`
+	RequirePermission bool               `json:"require_permission,omitempty"`
 }
 
 // ToolCall selects a configured source or an identified dependency artifact,
 // optionally followed by an isolated numerical program.
 type ToolCall struct {
-	Source  string `json:"source"`
-	Input   string `json:"input"`
-	Program string `json:"program"`
+	Source     string             `json:"source"`
+	Input      string             `json:"input"`
+	Program    string             `json:"program"`
+	Python     string             `json:"python,omitempty"`
+	Inputs     []string           `json:"inputs,omitempty"`
+	Parameters []QueryParameter   `json:"parameters,omitempty"`
+	Batches    [][]QueryParameter `json:"batches,omitempty"`
 }
 
 const MaxProgramBytes = 32 * 1024
@@ -37,6 +43,11 @@ const MaxProgramBytes = 32 * 1024
 var credentialEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 
 func (t Tools) Validate() error {
+	if t.Python != nil {
+		if err := t.Python.Validate(); err != nil {
+			return err
+		}
+	}
 	names := make([]string, 0, len(t.Sources))
 	for name := range t.Sources {
 		names = append(names, name)
@@ -86,12 +97,48 @@ func (s Source) Validate() error {
 			return errors.New("source credentials must be supplied through the configured environment variable")
 		}
 	}
+	if s.Acquisition != nil {
+		return s.Acquisition.Validate(s)
+	}
 	return nil
 }
 
 func (t Tools) ValidateCall(call ToolCall) error {
-	if call.Source == "" && call.Program == "" {
-		return errors.New("tool call requires a source or numerical program")
+	if call.Source == "" && call.Program == "" && call.Python == "" {
+		return errors.New("tool call requires a source or experiment")
+	}
+	if call.Python != "" {
+		if t.Python == nil {
+			return errors.New("Python execution is not configured")
+		}
+		if err := t.Python.Validate(); err != nil {
+			return err
+		}
+		if err := ValidatePythonScript(call.Python); err != nil {
+			return err
+		}
+		if call.Program != "" || call.Source != "" || call.Input != "" {
+			return errors.New("Python experiments use a separate tool call with explicit inputs")
+		}
+		if len(call.Inputs) > 32 {
+			return errors.New("too many Python inputs")
+		}
+		seen := map[string]bool{}
+		for _, selector := range call.Inputs {
+			id, name, ok := strings.Cut(selector, "/")
+			if !ok || !ValidID(id) || !ValidID(name) || seen[selector] {
+				return errors.New("invalid or duplicate Python input selector")
+			}
+			if id == "collection" {
+				src, ok := t.Sources[name]
+				if !ok || src.Acquisition == nil || src.Acquisition.ScheduleSeconds <= 0 {
+					return errors.New("input collection is not scheduled in this project")
+				}
+			}
+			seen[selector] = true
+		}
+	} else if len(call.Inputs) > 0 {
+		return errors.New("multiple inputs require Python")
 	}
 	if call.Source != "" {
 		if !ValidID(call.Source) {
@@ -104,9 +151,15 @@ func (t Tools) ValidateCall(call ToolCall) error {
 		if err := source.Validate(); err != nil {
 			return err
 		}
+		if err := source.ValidateAcquisitionCall(call); err != nil {
+			return err
+		}
 		if call.Input != "" {
 			return errors.New("tool call cannot combine an external source and dependency input")
 		}
+	}
+	if call.Source == "" && (len(call.Parameters) > 0 || len(call.Batches) > 0) {
+		return errors.New("query parameters require a configured source")
 	}
 	if call.Program != "" {
 		if !t.Compute {

@@ -15,7 +15,11 @@ import (
 type Vault struct{ Root string }
 
 func (v Vault) path(project, name string, src model.Source) string {
-	id := sha256.Sum256([]byte(project + "\x00" + name + "\x00" + src.URL + "\x00" + src.CredentialEnv))
+	identity := project + "\x00" + name + "\x00" + src.URL + "\x00" + src.CredentialEnv
+	if src.Acquisition != nil && src.Acquisition.Auth != "" && src.Acquisition.Auth != "bearer" {
+		identity += "\x00" + src.Acquisition.Auth + "\x00" + src.Acquisition.AuthHeader
+	}
+	id := sha256.Sum256([]byte(identity))
 	return filepath.Join(v.Root, "credentials", fmt.Sprintf("%x", id))
 }
 

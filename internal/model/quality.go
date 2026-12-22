@@ -30,8 +30,8 @@ func (q Quality) Validate(c Config) error {
 	if !q.Enabled() {
 		return nil
 	}
-	if q.RequireExperiment && !c.Tools.Compute {
-		return errors.New("empirical verification requires the numerical interpreter")
+	if q.RequireExperiment && !c.Tools.Compute && c.Tools.Python == nil {
+		return errors.New("empirical verification requires a configured experiment runtime")
 	}
 	if len(q.Hypotheses) == 0 {
 		return errors.New("quality policy requires named hypotheses")

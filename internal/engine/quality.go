@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -130,6 +131,36 @@ func independentExperiments(original, verification *model.Task) bool {
 	// The controller records input digests independently of model output.
 	// Canonicalize JSON to ignore formatting and key-order-only changes.
 	read := func(task *model.Task) (string, string, bool) {
+		if task.Tool.Python != "" {
+			for i := len(task.Artifacts) - 1; i >= 0; i-- {
+				a := task.Artifacts[i]
+				if a.Name != "manifest" {
+					continue
+				}
+				var m struct {
+					Program string `json:"program"`
+					Status  string `json:"status"`
+					Image   string `json:"image_id"`
+					Inputs  []struct {
+						Name   string `json:"name"`
+						SHA256 string `json:"sha256"`
+					} `json:"inputs"`
+				}
+				if json.Unmarshal([]byte(a.Content), &m) != nil || m.Program != task.Tool.Python || m.Status != "success" || m.Image == "" {
+					continue
+				}
+				digests := make([]string, 0, len(m.Inputs))
+				for _, input := range m.Inputs {
+					if len(input.SHA256) != 64 {
+						return "", "", false
+					}
+					digests = append(digests, input.SHA256)
+				}
+				sort.Strings(digests)
+				return strings.Join(digests, ","), strings.TrimSpace(m.Program), true
+			}
+			return "", "", false
+		}
 		for _, a := range task.Artifacts {
 			if a.Name != "manifest" {
 				continue
@@ -161,13 +192,13 @@ func independentExperiments(original, verification *model.Task) bool {
 }
 
 func executedExperiment(t *model.Task) bool {
-	if t == nil || t.Tool == nil || !t.ToolDone || t.ToolGrant == "deny" || t.Tool.Program == "" {
+	if t == nil || t.Tool == nil || !t.ToolDone || t.ToolGrant == "deny" || (t.Tool.Program == "" && t.Tool.Python == "") {
 		return false
 	}
 	manifest, stats := false, false
 	for _, a := range t.Artifacts {
 		manifest = manifest || a.Name == "manifest"
-		stats = stats || (a.Name == "statistics" && strings.TrimSpace(a.Content) != "{}")
+		stats = stats || (a.Name == "statistics" && strings.TrimSpace(a.Content) != "{}") || t.Tool.Python != "" && strings.HasPrefix(a.Name, "output-")
 	}
 	return manifest && stats
 }
@@ -229,7 +260,7 @@ func duplicateProposal(project *model.State, proposal model.Proposal, proposals 
 		if proposal.Role != role || normalizedFinding(proposal.Prompt) != normalizedFinding(prompt) {
 			return false
 		}
-		if (proposal.Tool == nil) != (tool == nil) || proposal.Tool != nil && *proposal.Tool != *tool {
+		if !reflect.DeepEqual(proposal.Tool, tool) {
 			return false
 		}
 		a, b := slices.Clone(proposal.DependsOn), slices.Clone(dependencies)

@@ -177,6 +177,9 @@ func (s *Store) encodeTask(project string, task model.Task, export bool) (diskTa
 		record := diskArtifact{Artifact: artifact}
 		if export {
 			record.Path = filepath.ToSlash(datasetPath(task, artifact))
+			// Derived files contain the decoded bytes rather than their
+			// canonical state representation.
+			record.Encoding = ""
 		} else {
 			content, err := s.encodeText(project, artifact.Content, false, true, true)
 			if err != nil {
